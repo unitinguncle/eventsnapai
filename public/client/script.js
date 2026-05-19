@@ -8,6 +8,8 @@ let currentClientQRUrl = '';
 let cliFeatureAlbum = false;
 let cliAlbumSet = new Set();
 let cliAlbumPhotos = [];
+// Download permission — read from event data on each event open
+let cliAllowDownload = true;
 
 // ── Notification state — must be declared before boot() to avoid TDZ error ──
 let cliNotifPollInterval = null;
@@ -24,6 +26,17 @@ let cliToastTimer = null;
   currentUser = JSON.parse(userStr);
   if (currentUser.role !== 'user' && currentUser.role !== 'admin' && currentUser.role !== 'manager') { window.location.href = '/landing'; return; }
   document.getElementById('hdr-user').textContent = currentUser.displayName;
+  
+  // Guard: if they are a user, check if they are actually a collab member stuck in the client portal
+  if (currentUser.role === 'user') {
+    apiFetch('/auth/me').then(r => r.json()).then(me => {
+      if (me.isCollabMember) {
+        // They shouldn't be here, and they likely need a new token with eventId. Force logout.
+        logout();
+      }
+    }).catch(() => {});
+  }
+
   loadEvents();
   startCliNotifPolling();
 })();
@@ -142,6 +155,11 @@ async function openEvent(eventId){
     currentEvent=data.event;
     allPhotos=data.photos||[];
 
+    // Store download permission for this event
+    cliAllowDownload = currentEvent.allow_client_download !== false;
+    // Apply permission immediately to visible download buttons
+    _applyDownloadPermissionUI();
+
     document.getElementById('detail-name').textContent=currentEvent.name;
     document.getElementById('detail-bucket').textContent=currentEvent.bucket_name;
 
@@ -168,6 +186,7 @@ async function openEvent(eventId){
     }
   }
 }
+
 
 function closeDetail(){
   document.getElementById('event-detail').style.display='none';
@@ -314,7 +333,7 @@ function renderLibrary(photos){
   // Capture array ref for closure
   const arr = photos;
   lib.innerHTML=`<div class="photo-grid">${arr.map((p,i)=>`
-    <div class="photo-thumb" onclick="openLb('${p.thumbUrl.replace(/'/g,"\\'")}','${p.fullUrl}','${p.id}',cliOpenArr,${i})">
+    <div class="photo-thumb" onclick="openLb('${p.thumbUrl.replace(/'/g,"\\'")}',null,'${p.id}',cliOpenArr,${i})">
       <img src="${p.thumbUrl}" loading="lazy" onerror="this.parentElement.style.display='none'">
       <button class="fav-btn ${favSet.has(p.id)?'active':''}" data-fav-id="${p.id}" onclick="toggleFav('${p.id}',event)">${favSet.has(p.id)?'♥':'♡'}</button>
       ${cliFeatureAlbum?`<button class="fav-btn ${cliAlbumSet.has(p.id)?'active':''}" data-album-id="${p.id}" onclick="event.stopPropagation();toggleCliAlbum('${p.id}')" style="right:36px;background:rgba(217,119,6,0.85)" title="${cliAlbumSet.has(p.id)?'Remove from album':'Add to album'}">${cliAlbumSet.has(p.id)?'📚':'📖'}</button>`:''}
@@ -337,13 +356,14 @@ async function renderFavorites(){
   }
 
   countEl.textContent=`${favSet.size} favorite${favSet.size!==1?'s':''}`;
-  dlBtn.style.display='inline-flex';
+  dlBtn.style.display = cliAllowDownload ? 'inline-flex' : 'none';
+
 
   // Filter from allPhotos
   const favPhotos = allPhotos.filter(p => favSet.has(p.id));
   window.cliFavArr = favPhotos;
   lib.innerHTML=`<div class="photo-grid">${favPhotos.map((p,i)=>`
-    <div class="photo-thumb" onclick="openLb('${p.thumbUrl.replace(/'/g,"\\'")}','${p.fullUrl}','${p.id}',cliFavArr,${i})">
+    <div class="photo-thumb" onclick="openLb('${p.thumbUrl.replace(/'/g,"\\'")}',null,'${p.id}',cliFavArr,${i})">
       <img src="${p.thumbUrl}" loading="lazy" onerror="this.parentElement.style.display='none'">
       <button class="fav-btn active" data-fav-id="${p.id}" onclick="toggleFav('${p.id}',event)">♥</button>
     </div>
@@ -351,34 +371,182 @@ async function renderFavorites(){
 }
 
 async function downloadAllFavs(){
+  if (!cliAllowDownload) { showDownloadBlockedModal(); return; }
   const favPhotos=allPhotos.filter(p=>favSet.has(p.id));
   for(let i=0;i<favPhotos.length;i++){
-    await downloadUrl(favPhotos[i].fullUrl, `favorite-${i+1}.jpg`);
+    // Fetch on-demand download URL for each photo
+    const url = await _getDownloadUrl(favPhotos[i].id);
+    if (!url) continue;
+    await downloadUrl(url, `favorite-${i+1}.jpg`);
     await new Promise(r=>setTimeout(r,400));
   }
 }
 
+// ── Download Permission Helpers ──
+
+/**
+ * Shows the download-blocked modal with the required message.
+ */
+function showDownloadBlockedModal() {
+  let modal = document.getElementById('download-blocked-modal');
+  if (!modal) {
+    modal = document.createElement('div');
+    modal.id = 'download-blocked-modal';
+    modal.innerHTML = `
+      <div class="dlb-overlay" onclick="closeDownloadBlockedModal()"></div>
+      <div class="dlb-card">
+        <div class="dlb-icon">🔒</div>
+        <h3 class="dlb-title">Downloading Not Available</h3>
+        <p class="dlb-msg">Picture downloading is currently not active, Please contact your admin.</p>
+        <button class="dlb-btn" onclick="closeDownloadBlockedModal()">Got it</button>
+      </div>
+    `;
+    document.body.appendChild(modal);
+  }
+  modal.classList.add('open');
+}
+
+function closeDownloadBlockedModal() {
+  const modal = document.getElementById('download-blocked-modal');
+  if (modal) modal.classList.remove('open');
+}
+
+/**
+ * Applies the download permission flag to the UI:
+ * hides/shows the global download buttons based on cliAllowDownload.
+ */
+function _applyDownloadPermissionUI() {
+  const dlAllFavsBtn = document.getElementById('dl-all-favs');
+  const dlAlbumBtn = document.getElementById('dl-cli-album');
+  const lbDlBtn = document.getElementById('lb-download-btn');
+  if (dlAllFavsBtn) dlAllFavsBtn.style.display = cliAllowDownload ? 'inline-flex' : 'none';
+  if (dlAlbumBtn) dlAlbumBtn.style.display = cliAllowDownload ? 'inline-flex' : 'none';
+  if (lbDlBtn) lbDlBtn.style.display = cliAllowDownload ? 'inline-flex' : 'none';
+}
+
+/**
+ * Fetches on-demand download URL for a single photo (attachment disposition).
+ * Used for explicit downloads from favorites tab etc.
+ */
+async function _getDownloadUrl(photoId) {
+  if (!currentEvent) return null;
+  try {
+    const r = await apiFetch(`/events/${currentEvent.id}/photos/${photoId}/url`);
+    if (!r.ok) return null;
+    const d = await r.json();
+    // Re-request with attachment disposition isn't needed — presigned URLs
+    // from the on-demand endpoint use 'inline'. For explicit user download
+    // the browser will use the filename from the <a download> attribute.
+    return d.fullUrl;
+  } catch { return null; }
+}
+
+
 // ── Lightbox ──
 let lbPhotos = [];  // current photo array open in lightbox
 let lbIndex  = -1;  // index within lbPhotos
+let _lbLoadingId = 0; // cancellation token for in-flight loads
 
+/**
+ * Opens the lightbox on a photo.
+ * Shows the thumbnail instantly as a placeholder, then loads the full image
+ * asynchronously in the background — giving instant visual feedback.
+ */
 function openLb(thumbUrl, fullUrl, photoId, photosArr, index){
-  // Accept context arrays so prev/next can navigate
   lbPhotos = photosArr || [];
   lbIndex  = (index !== undefined) ? index : -1;
-  currentLbUrl = fullUrl;
   currentLbPhotoId = photoId;
-  document.getElementById('lb-img').src = fullUrl;
+
+  // Download button visibility
+  const dlBtn = document.getElementById('lb-download-btn');
+  if (dlBtn) dlBtn.style.display = cliAllowDownload ? 'inline-flex' : 'none';
+
   document.getElementById('lb').classList.add('open');
   document.getElementById('lb-fav-btn').style.display = 'inline-flex';
   updateLbFavBtn();
   updateLbNav();
+
+  _lbShowPhoto(photoId, thumbUrl);
 }
+
+/**
+ * Displays a photo in the lightbox.
+ * Immediately shows the thumbnail as placeholder, then loads the full-res image.
+ * Cancels any in-flight load from a previous navigation.
+ */
+function _lbShowPhoto(photoId, thumbUrl) {
+  const img = document.getElementById('lb-img');
+  const loadToken = ++_lbLoadingId;
+
+  // Show thumb instantly so the frame feels responsive
+  img.classList.remove('lb-img-loaded');
+  img.classList.add('lb-img-loading');
+  if (thumbUrl) {
+    img.src = thumbUrl;
+  } else {
+    img.src = '';
+  }
+
+  // Show spinner overlay
+  const spinner = document.getElementById('lb-spinner');
+  if (spinner) spinner.style.display = 'flex';
+
+  // Load full image asynchronously
+  if (!currentEvent) return;
+  apiFetch(`/events/${currentEvent.id}/photos/${photoId}/url`)
+    .then(r => r.ok ? r.json() : null)
+    .then(d => {
+      if (!d || loadToken !== _lbLoadingId) return; // cancelled
+      currentLbUrl = d.fullUrl;
+      const fullImg = new Image();
+      fullImg.onload = () => {
+        if (loadToken !== _lbLoadingId) return; // cancelled
+        img.src = d.fullUrl;
+        img.classList.remove('lb-img-loading');
+        img.classList.add('lb-img-loaded');
+        if (spinner) spinner.style.display = 'none';
+      };
+      fullImg.onerror = () => { if (spinner) spinner.style.display = 'none'; };
+      fullImg.src = d.fullUrl;
+
+      // Pre-cache adjacent photos in the background
+      _lbPrecache(lbIndex);
+    })
+    .catch(() => { if (spinner) spinner.style.display = 'none'; });
+}
+
+/** Pre-fetches the next and previous photos so navigation feels instant. */
+function _lbPrecache(centerIdx) {
+  if (!currentEvent || !lbPhotos.length) return;
+  [-1, 1].forEach(delta => {
+    const i = centerIdx + delta;
+    if (i < 0 || i >= lbPhotos.length) return;
+    const p = lbPhotos[i];
+    if (!p.id || p._urlCached) return;
+    apiFetch(`/events/${currentEvent.id}/photos/${p.id}/url`)
+      .then(r => r.ok ? r.json() : null)
+      .then(d => {
+        if (!d) return;
+        p._cachedFullUrl = d.fullUrl;
+        p._urlCached = true;
+        // Warm up browser cache
+        const img = new Image();
+        img.src = d.fullUrl;
+      })
+      .catch(() => {});
+  });
+}
+
 
 function closeLb(){
   document.getElementById('lb').classList.remove('open');
   document.getElementById('lb-img').src = '';
+  document.getElementById('lb-img').classList.remove('lb-img-loaded','lb-img-loading');
+  const spinner = document.getElementById('lb-spinner');
+  if (spinner) spinner.style.display = 'none';
+  ++_lbLoadingId; // cancel any in-flight load
   lbPhotos = []; lbIndex = -1;
+  currentLbUrl = null; currentLbPhotoId = null;
 }
 
 function lbNavigate(delta){
@@ -387,12 +555,14 @@ function lbNavigate(delta){
   if (next < 0 || next >= lbPhotos.length) return;
   const p = lbPhotos[next];
   lbIndex = next;
-  currentLbUrl = p.fullUrl;
   currentLbPhotoId = p.id;
-  document.getElementById('lb-img').src = p.fullUrl;
+  currentLbUrl = p._cachedFullUrl || null; // may be null — will be loaded async
   updateLbFavBtn();
   updateLbNav();
+  // Show thumb instantly; full image loads async
+  _lbShowPhoto(p.id, p.thumbUrl);
 }
+
 
 function updateLbNav(){
   const prevBtn = document.getElementById('lb-prev');
@@ -437,6 +607,21 @@ async function downloadUrl(url, filename){
     setTimeout(()=>URL.revokeObjectURL(blobUrl),10000);
   } catch(e) { window.open(url,'_blank'); }
 }
+
+/**
+ * Called from the lightbox download button.
+ * Checks permission, fetches an on-demand download URL, then saves the file.
+ */
+async function downloadCurrentPhoto() {
+  if (!cliAllowDownload) { showDownloadBlockedModal(); return; }
+  if (!currentLbPhotoId || !currentEvent) return;
+  try {
+    const url = await _getDownloadUrl(currentLbPhotoId);
+    if (!url) { showBanner('Failed to get download link', 'err'); return; }
+    await downloadUrl(url, 'photo.jpg');
+  } catch { showBanner('Download failed', 'err'); }
+}
+
 
 // ── QR Share (img-based, no CDN library — NEW: Stage 5.0) ──
 function loadClientQR(){
@@ -728,7 +913,7 @@ async function loadCliAlbum(){
     cliAlbumSet = new Set(cliAlbumPhotos.map(p=>p.id));
 
     if(countEl) countEl.textContent = `${cliAlbumPhotos.length} photo${cliAlbumPhotos.length!==1?'s':''} in album`;
-    if(dlBtn) dlBtn.style.display = cliAlbumPhotos.length ? 'inline-flex' : 'none';
+    if(dlBtn) dlBtn.style.display = (cliAlbumPhotos.length && cliAllowDownload) ? 'inline-flex' : 'none';
 
     if(!cliAlbumPhotos.length){
       if(libEl) libEl.innerHTML='<div class="empty"><div class="empty-icon">📚</div><div class="empty-title">No photos in album yet</div><div style="font-size:13px;color:var(--muted);margin-top:.5rem">The event manager adds photos to the album.</div></div>';
@@ -736,7 +921,7 @@ async function loadCliAlbum(){
     }
 
     if(libEl) libEl.innerHTML=`<div class="photo-grid">${cliAlbumPhotos.map(p=>`
-      <div class="photo-thumb" onclick="openLb('${p.thumbUrl.replace(/'/g,"\\'")}','${p.fullUrl}','${p.id}')">
+      <div class="photo-thumb" onclick="openLb('${p.thumbUrl.replace(/'/g,"\\'")}',null,'${p.id}')">
         <img src="${p.thumbUrl}" loading="lazy" onerror="this.parentElement.style.display='none'">
         <button class="fav-btn active" data-album-id="${p.id}" onclick="event.stopPropagation();toggleCliAlbum('${p.id}')" style="background:rgba(217,119,6,0.85)" title="Remove from album">📚</button>
       </div>`).join('')}</div>`;
@@ -768,11 +953,13 @@ async function toggleCliAlbum(photoId){
 }
 
 async function downloadCliAlbum(){
+  if (!cliAllowDownload) { showDownloadBlockedModal(); return; }
   if(!cliAlbumPhotos.length) return;
   showBanner('Downloading album photos…');
   for(const p of cliAlbumPhotos){
     try{
-      await downloadUrl(p.fullUrl, p.rustfs_object_id||'photo.jpg');
+      const url = await _getDownloadUrl(p.id);
+      if (url) await downloadUrl(url, p.rustfs_object_id||'photo.jpg');
       await new Promise(res=>setTimeout(res,400));
     }catch(_){}
   }

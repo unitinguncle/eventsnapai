@@ -6,6 +6,8 @@ let lastRefreshTime = 0;
 let isRefreshing = false;
 let selectMode=null, selected=new Set();
 let currentLbUrl=null;
+// Download permission — read from event token on boot
+let visitorAllowDownload = true;
 
 // ─── Member Portal State ────────────────────────────────────────────────────
 let memberToken  = null;
@@ -232,6 +234,7 @@ function clearSelection(){
 
 // ── Downloads ──
 async function downloadAll(key){
+  if (!visitorAllowDownload) { showDownloadBlockedModal(); return; }
   const photos=key==='mine'?myPhotos:key==='favs'?favPhotos:generalPhotos;
   for(let i=0;i<photos.length;i++){
     await downloadUrl(photos[i].fullUrl || photos[i].url, `photo-${i+1}.jpg`);
@@ -240,6 +243,7 @@ async function downloadAll(key){
 }
 
 async function downloadSelected(){
+  if (!visitorAllowDownload) { showDownloadBlockedModal(); return; }
   const toDownload=[];
   selected.forEach(id=>{
     const [key,idx]=id.split('-');
@@ -268,23 +272,87 @@ async function downloadUrl(url, filename){
   }
 }
 
-// ── Lightbox ──
+// ── Download Permission Helpers ──
+function showDownloadBlockedModal() {
+  let modal = document.getElementById('download-blocked-modal');
+  if (!modal) {
+    modal = document.createElement('div');
+    modal.id = 'download-blocked-modal';
+    modal.innerHTML = `
+      <div class="dlb-overlay" onclick="closeDownloadBlockedModal()"></div>
+      <div class="dlb-card">
+        <div class="dlb-icon">🔒</div>
+        <h3 class="dlb-title">Downloading Not Available</h3>
+        <p class="dlb-msg">Picture downloading is currently not active, Please contact your admin.</p>
+        <button class="dlb-btn" onclick="closeDownloadBlockedModal()">Got it</button>
+      </div>
+    `;
+    document.body.appendChild(modal);
+  }
+  modal.classList.add('open');
+}
+function closeDownloadBlockedModal() {
+  const modal = document.getElementById('download-blocked-modal');
+  if (modal) modal.classList.remove('open');
+}
+
+/** Called from anonymous visitor lightbox Download button */
+async function downloadCurrentPhoto() {
+  if (!visitorAllowDownload) { showDownloadBlockedModal(); return; }
+  if (!currentLbUrl) return;
+  await downloadUrl(currentLbUrl, 'photo.jpg');
+}
+
+
+// ── Lightbox (anonymous visitor) ──
 let lbArr = [];  // current photo array
 let lbIdx = -1;  // current index
+let _lbLoadToken = 0; // cancellation counter for async loads
 
 function openLb(url, photosArr, index){
   lbArr = photosArr || [];
   lbIdx = (index !== undefined) ? index : -1;
   currentLbUrl = url;
-  document.getElementById('lb-img').src = url;
   document.getElementById('lb').classList.add('open');
   updateLbNav();
+
+  // Show the full URL directly — anonymous visitor photos already have fullUrl from search results
+  _visitorLbShow(url);
 }
+
+function _visitorLbShow(url) {
+  const img = document.getElementById('lb-img');
+  const token = ++_lbLoadToken;
+  const spinner = document.getElementById('lb-spinner');
+
+  img.classList.remove('lb-img-loaded');
+  img.classList.add('lb-img-loading');
+  img.src = url; // show immediately (already a presigned URL)
+  if (spinner) spinner.style.display = 'flex';
+
+  // Reveal spinner until image is decoded
+  const loader = new Image();
+  loader.onload = () => {
+    if (token !== _lbLoadToken) return;
+    img.classList.remove('lb-img-loading');
+    img.classList.add('lb-img-loaded');
+    if (spinner) spinner.style.display = 'none';
+  };
+  loader.onerror = () => { if (spinner) spinner.style.display = 'none'; };
+  loader.src = url;
+}
+
 
 function closeLb(){
   document.getElementById('lb').classList.remove('open');
-  document.getElementById('lb-img').src = '';
+  const img = document.getElementById('lb-img');
+  img.src = '';
+  img.classList.remove('lb-img-loaded','lb-img-loading');
+  const spinner = document.getElementById('lb-spinner');
+  if (spinner) spinner.style.display = 'none';
+  ++_lbLoadToken;
   lbArr = []; lbIdx = -1;
+  currentLbUrl = null;
 }
 
 function lbNavigate(delta){
@@ -294,9 +362,10 @@ function lbNavigate(delta){
   lbIdx = next;
   const p = lbArr[lbIdx];
   currentLbUrl = p.fullUrl || p.url;
-  document.getElementById('lb-img').src = currentLbUrl;
+  _visitorLbShow(currentLbUrl);
   updateLbNav();
 }
+
 
 function updateLbNav(){
   const prevBtn = document.getElementById('lb-prev');
@@ -342,6 +411,13 @@ async function boot(){
     const d=await r.json();
     eventData = d.event;
 
+    // Read visitor download permission from token response
+    visitorAllowDownload = eventData?.allow_visitor_download !== false;
+    // Hide all download buttons if visitor download is disabled
+    if (!visitorAllowDownload) {
+      document.querySelectorAll('.btn-dl, #lb-dl').forEach(btn => btn.style.display = 'none');
+    }
+
     // ── Collaborative event: show member login gate ──
     if (d.isCollaborative) {
       document.getElementById('login-event-name').textContent = eventData.name;
@@ -367,6 +443,7 @@ async function boot(){
     setTimeout(()=>{ hideSplash(); show('welcome-screen'); }, 2500);
   }catch(e){showError('Could not connect to the server. Check your connection.');hideSplash();}
 }
+
 
 function hideSplash(){
   const splash=document.getElementById('splash-screen');
@@ -522,10 +599,34 @@ function mUploaderBadge(name) {
 
 // ── Fetch helper with member auth ─────────────────────────────────
 async function mFetch(path, opts={}) {
-  return fetch(API+path, { ...opts, headers:{ 'Authorization':`Bearer ${memberToken}`, ...(opts.headers||{}) } });
+  const r = await fetch(API+path, { ...opts, headers:{ 'Authorization':`Bearer ${memberToken}`, ...(opts.headers||{}) } });
+  if (r.status === 401 || r.status === 403) {
+    showMemberSessionExpired();
+  }
+  return r;
 }
 
-// ── UPLOAD TAB ────────────────────────────────────────────────────
+function showMemberSessionExpired() {
+  clearInterval(mSyncInterval);
+  let overlay = document.getElementById('m-session-expired-overlay');
+  if (!overlay) {
+    overlay = document.createElement('div');
+    overlay.id = 'm-session-expired-overlay';
+    overlay.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);background:rgba(0,0,0,0.6);z-index:999999;display:flex;align-items:center;justify-content:center;padding:2rem;box-sizing:border-box;color:#fff;';
+    overlay.innerHTML = `
+      <div style="background:var(--bg);border:1px solid var(--border);border-radius:12px;padding:2rem;text-align:center;max-width:400px;width:100%">
+        <div style="font-size:3rem;margin-bottom:1rem">⏱️</div>
+        <h2 style="margin:0 0 .5rem;color:var(--text)">Session Expired</h2>
+        <p style="margin:0 0 1.5rem;color:var(--muted);font-size:14px">Your session has timed out. Please log in again to continue.</p>
+        <button class="btn btn-primary" style="width:100%" onclick="document.getElementById('m-session-expired-overlay').style.display='none'; memberLogout();">Log In Again</button>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+  }
+  overlay.style.display = 'flex';
+}
+
+// ── UPLOAD TAB ─────────────────────────────────────────────────────────────────
 function mHandleFiles(files) {
   for (const f of files) {
     if (!f.type.startsWith('image/') || f.size > 40*1024*1024) continue;
@@ -542,16 +643,43 @@ function mRenderQueue() {
   c.innerHTML = mUploadQueue.map((q,i) => `
     <div class="m-queue-item">
       <div class="m-queue-name">${q.file.name}</div>
-      <div class="m-queue-status s-${q.status}">
-        ${q.status==='uploading'?'Uploading…':q.status==='ok'?(q.faces!==undefined?q.faces+' face'+(q.faces!==1?'s':''):'✓'):q.status==='skipped'?'Duplicate':q.status==='error'?'✕ Error':q.status}
+      <div class="m-queue-status s-${q.status}" style="display:flex;align-items:center;gap:6px">
+        <span>${q.status==='uploading'?'Uploading…':q.status==='ok'?(q.faces!==undefined?q.faces+' face'+(q.faces!==1?'s':''):'✓'):q.status==='skipped'?'Duplicate':q.status==='error'?'✕ Error':q.status}</span>
+        ${q.status==='error'?`<button onclick="mRetrySingle(${i})" style="font-size:11px;padding:2px 8px;border-radius:12px;background:rgba(99,102,241,0.15);border:1px solid rgba(99,102,241,0.4);color:#818cf8;cursor:pointer;white-space:nowrap">↻ Retry</button>`:''}
       </div>
     </div>`).join('');
+  // Show/hide Retry-all button
+  const retryAllBtn = document.getElementById('m-retry-all-btn');
+  if (retryAllBtn) {
+    const errCount = mUploadQueue.filter(q => q.status==='error').length;
+    retryAllBtn.style.display = errCount > 0 ? 'inline-flex' : 'none';
+    retryAllBtn.textContent = `↻ Retry failed (${errCount})`;
+  }
 }
 
 let mUploadPhotos = []; // photos uploaded this session
 
+// Per-batch fetch with up to 3 retries and a 120-second hard timeout.
+async function _memberUploadBatch(formData, eventId) {
+  const MAX_ATTEMPTS = 3;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 120000);
+    try {
+      const r = await mFetch(`/upload/${eventId}`, { method:'POST', body:formData, signal:controller.signal });
+      clearTimeout(timer);
+      return r;
+    } catch(err) {
+      clearTimeout(timer);
+      if (attempt === MAX_ATTEMPTS) throw err;
+      await new Promise(r => setTimeout(r, 2000 * attempt));
+    }
+  }
+}
+
 async function mStartUpload() {
   if (!mUploadQueue.length) return;
+  if (!mUploadQueue.some(q => q.status==='pending')) return;
   mUploadCancelled = false;
   const startBtn = document.getElementById('m-start-btn');
   startBtn.disabled = true; startBtn.textContent = 'Uploading…';
@@ -559,19 +687,21 @@ async function mStartUpload() {
   progressBar.classList.add('visible');
   document.getElementById('m-progress-fill').style.width = '0%';
   document.getElementById('m-progress-text').textContent = '';
-  let done = 0; const total = mUploadQueue.length;
-  for (let i=0; i<total; i+=5) {
+  let done = 0; const total = mUploadQueue.filter(q => q.status==='pending').length;
+  for (let i=0; i<mUploadQueue.length; i+=5) {
     if (mUploadCancelled) break;
     const batch = mUploadQueue.slice(i, i+5);
+    const pendingBatch = batch.filter(q => q.status==='pending');
+    if (!pendingBatch.length) continue;
     const fd = new FormData();
-    batch.forEach(q => { if(q.status==='pending'){fd.append('files',q.file);q.status='uploading';} });
+    pendingBatch.forEach(q => { fd.append('files',q.file); q.status='uploading'; });
     mRenderQueue();
     try {
-      const res = await mFetch(`/upload/${eventId}`, { method:'POST', body:fd });
-      if (!res.ok) { batch.forEach(q=>{if(q.status==='uploading'){q.status='error';}}); }
+      const res = await _memberUploadBatch(fd, eventId);
+      if (!res.ok) { pendingBatch.forEach(q=>{if(q.status==='uploading'){q.status='error';}}); }
       else {
         const data = await res.json(); let ri=0;
-        batch.forEach(q=>{
+        pendingBatch.forEach(q=>{
           if(q.status==='uploading'){
             const r=data.results?.[ri++];
             if(r?.status==='ok'){q.status='ok';q.faces=r.facesIndexed;}
@@ -580,8 +710,8 @@ async function mStartUpload() {
           }
         });
       }
-    } catch(e) { batch.forEach(q=>{if(q.status==='uploading')q.status='error';}); }
-    done += batch.length;
+    } catch(e) { pendingBatch.forEach(q=>{if(q.status==='uploading')q.status='error';}); }
+    done += pendingBatch.length;
     const pct = Math.round((done/total)*100);
     document.getElementById('m-progress-fill').style.width = pct+'%';
     document.getElementById('m-progress-text').textContent = `${done} of ${total} uploaded (${pct}%)`;
@@ -597,6 +727,33 @@ function mClearQueue() {
   mUploadQueue = []; mRenderQueue();
   document.getElementById('m-upload-actions').style.display = 'none';
 }
+
+// Retry a single errored file
+function mRetrySingle(idx) {
+  if (mUploadQueue[idx]) { mUploadQueue[idx].status='pending'; mUploadQueue[idx].error=null; }
+  mRenderQueue();
+  mStartUpload();
+}
+
+// Reset all errored items to pending and restart
+function mRetryAllFailed() {
+  mUploadQueue.forEach(q => { if(q.status==='error'){ q.status='pending'; q.error=null; } });
+  mRenderQueue();
+  mStartUpload();
+}
+
+// Auto-resume when tab becomes visible after phone call / app switch
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  const stalled = mUploadQueue.filter(q => q.status==='uploading');
+  if (stalled.length) {
+    stalled.forEach(q => { q.status='pending'; q.error=null; });
+    mRenderQueue();
+    const txt = document.getElementById('m-progress-text');
+    if (txt) txt.textContent = '📶 Connection restored — resuming upload…';
+    mStartUpload();
+  }
+});
 
 // ── MY PHOTOS TAB (selfie search) ────────────────────────────────
 async function mStartSelfie() {
@@ -871,20 +1028,24 @@ async function mDeletePhoto(photoId, context) {
   } catch(e) { alert('Failed to delete photo'); }
 }
 
-// ── Download all ──────────────────────────────────────────────────
-async function mDownloadAll(context) {
+// ── Download all ──────────────────────────────────────────────────────
+function mDownloadAll(context) {
+  if (!visitorAllowDownload) { showDownloadBlockedModal(); return; }
   const map = { all: mAllPhotos, mine: mMinePhotos, 'personal-favs': mPersonalFavPhotos, 'group-favs': mGroupFavPhotos, 'my-uploads': mMyUploadedPhotos };
   const photos = map[context] || [];
-  for (let i=0; i<photos.length; i++) {
-    try {
-      const a=document.createElement('a');
-      a.href=photos[i].fullUrl||photos[i].thumbUrl;
-      a.download=`photo-${i+1}.jpg`; a.target='_blank';
-      document.body.appendChild(a); a.click(); document.body.removeChild(a);
-      await new Promise(r=>setTimeout(r,400));
-    } catch(_) {}
-  }
+  (async () => {
+    for (let i=0; i<photos.length; i++) {
+      try {
+        const a=document.createElement('a');
+        a.href=photos[i].fullUrl||photos[i].thumbUrl;
+        a.download=`photo-${i+1}.jpg`; a.target='_blank';
+        document.body.appendChild(a); a.click(); document.body.removeChild(a);
+        await new Promise(r=>setTimeout(r,400));
+      } catch(_) {}
+    }
+  })();
 }
+
 
 // ── Member Lightbox ───────────────────────────────────────────────
 function mOpenLb(context, idx) {
@@ -929,11 +1090,13 @@ function mToggleLbFav() {
 }
 
 function mLbDownload() {
+  if (!visitorAllowDownload) { showDownloadBlockedModal(); return; }
   const p = mLbPhotos[mLbIdx];
   if (!p) return;
   const a=document.createElement('a'); a.href=p.fullUrl||p.thumbUrl; a.download='photo.jpg'; a.target='_blank';
   document.body.appendChild(a); a.click(); document.body.removeChild(a);
 }
+
 
 function mLbDelete() {
   const p = mLbPhotos[mLbIdx]; if (!p) return;

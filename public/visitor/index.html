@@ -148,10 +148,15 @@
 <div class="lb" id="lb">
   <button class="lb-close" onclick="closeLb()">✕</button>
   <button id="lb-prev" class="lb-nav lb-nav-prev" onclick="lbNavigate(-1)" style="display:none">❮</button>
-  <img id="lb-img" src="" alt="Photo">
+  <div class="lb-img-wrap">
+    <img id="lb-img" src="" alt="Photo">
+    <div id="lb-spinner" class="lb-spinner" style="display:none">
+      <div class="lb-spinner-ring"></div>
+    </div>
+  </div>
   <button id="lb-next" class="lb-nav lb-nav-next" onclick="lbNavigate(1)" style="display:none">❯</button>
   <div class="lb-bar">
-    <button id="lb-dl" class="lb-btn" onclick="downloadUrl(currentLbUrl,'photo.jpg')">⬇ Download</button>
+    <button id="lb-dl" class="lb-btn" onclick="downloadCurrentPhoto()">⬇ Download</button>
     <button class="lb-btn" onclick="closeLb()">Close</button>
   </div>
 </div>
@@ -199,6 +204,7 @@
       </div>
       <div id="m-upload-actions" style="display:none;gap:8px;margin-bottom:1rem">
         <button class="btn btn-primary" id="m-start-btn" onclick="mStartUpload()">Upload all</button>
+        <button class="btn btn-sm" id="m-retry-all-btn" onclick="mRetryAllFailed()" style="display:none;align-items:center;gap:4px;background:rgba(99,102,241,0.12);border:1px solid rgba(99,102,241,0.35);color:#818cf8">↻ Retry failed</button>
         <button class="btn" onclick="mClearQueue()">Clear</button>
       </div>
       <div class="progress-bar-container" id="m-progress-bar" style="position:relative;top:0;margin-bottom:.5rem">

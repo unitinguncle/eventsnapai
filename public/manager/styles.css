@@ -220,3 +220,28 @@ input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(76,175,227,.15)
   font-size:12px;color:var(--ok);background:var(--ok-l);
   padding:3px 10px;border-radius:20px;margin-bottom:.75rem;
 }
+
+/* ── Download Permission Panel ────────────────────────────────────── */
+.dl-perm-panel{background:var(--surface);border:.5px solid var(--border);border-radius:var(--rl);padding:1.1rem 1.25rem;margin-bottom:1.25rem;box-shadow:0 2px 12px rgba(0,0,0,.06)}
+.dl-perm-header{display:flex;align-items:baseline;gap:.6rem;margin-bottom:.9rem;flex-wrap:wrap}
+.dl-perm-title{font-size:14px;font-weight:700;color:var(--text)}
+.dl-perm-sub{font-size:12px;color:var(--muted)}
+.dl-perm-toggles{display:flex;flex-direction:column;gap:0}
+.dl-perm-row{display:flex;align-items:center;gap:12px;padding:.65rem 0}
+.dl-perm-info{flex:1;display:flex;flex-direction:column;gap:2px}
+.dl-perm-label{font-size:13px;font-weight:600;color:var(--text)}
+.dl-perm-desc{font-size:12px;color:var(--muted)}
+.dl-perm-divider{height:.5px;background:var(--border);margin:0 0}
+.dl-perm-status{font-size:11px;font-weight:600;padding:2px 8px;border-radius:20px;white-space:nowrap}
+.status-on{background:rgba(15,110,86,.12);color:#0F6E56;border:1px solid rgba(15,110,86,.25)}
+.status-off{background:rgba(162,45,45,.1);color:#A32D2D;border:1px solid rgba(162,45,45,.2)}
+/* Pill Toggle Switch */
+.dl-toggle{position:relative;width:48px;height:26px;flex-shrink:0;background:var(--border-s);border:none;border-radius:13px;cursor:pointer;transition:background .25s;padding:0;outline:none}
+.dl-toggle.on{background:var(--accent)}
+.dl-toggle-knob{position:absolute;top:3px;left:3px;width:20px;height:20px;background:#fff;border-radius:50%;box-shadow:0 1px 4px rgba(0,0,0,.25);transition:transform .25s;display:block}
+.dl-toggle.on .dl-toggle-knob{transform:translateX(22px)}
+.dl-toggle:disabled{opacity:.5;cursor:not-allowed}
+@media(prefers-color-scheme:dark){
+  .status-on{background:rgba(29,158,117,.2);color:#1D9E75;border-color:rgba(29,158,117,.4)}
+  .status-off{background:rgba(226,75,74,.15);color:#E24B4A;border-color:rgba(226,75,74,.3)}
+}

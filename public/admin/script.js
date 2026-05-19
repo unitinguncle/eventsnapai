@@ -260,6 +260,20 @@ function renderEventsTable(){
       <td style="font-size:12px;color:var(--muted)">${new Date(e.created_at).toLocaleDateString()}</td>
       <td>${e.photo_count||0}</td>
       <td>${qualityBadge(e.jpeg_quality)}</td>
+      <td style="text-align:center">
+        <button class="dl-pill ${e.allow_client_download!==false?'dl-pill-on':'dl-pill-off'}"
+          onclick="toggleAdminEventDl('${e.id}','client',${e.allow_client_download!==false})"
+          title="${e.allow_client_download!==false?'Disable client downloads':'Enable client downloads'}">
+          ${e.allow_client_download!==false?'✓ On':'✗ Off'}
+        </button>
+      </td>
+      <td style="text-align:center">
+        <button class="dl-pill ${e.allow_visitor_download!==false?'dl-pill-on':'dl-pill-off'}"
+          onclick="toggleAdminEventDl('${e.id}','visitor',${e.allow_visitor_download!==false})"
+          title="${e.allow_visitor_download!==false?'Disable visitor downloads':'Enable visitor downloads'}">
+          ${e.allow_visitor_download!==false?'✓ On':'✗ Off'}
+        </button>
+      </td>
       <td style="text-align:right">
         <div class="user-actions" style="justify-content:flex-end">
           <button class="act-btn" onclick='selectEvent(${JSON.stringify(e).replace(/'/g,"&apos;")})'>Open</button>
@@ -269,6 +283,46 @@ function renderEventsTable(){
     </tr>
   `).join('');
 }
+
+/**
+ * Toggles a download permission for an event from the admin list view.
+ * @param {string} eventId
+ * @param {'client'|'visitor'} type
+ * @param {boolean} currentValue - the current state (true = enabled)
+ */
+async function toggleAdminEventDl(eventId, type, currentValue) {
+  const newValue = !currentValue;
+  const payload = type === 'client'
+    ? { allowClientDownload: newValue }
+    : { allowVisitorDownload: newValue };
+
+  try {
+    const r = await apiFetch(`/events/${eventId}/download-permissions`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      showBanner(d.error || 'Failed to update permission', 'err');
+      return;
+    }
+    const data = await r.json();
+    // Update the event in the allEvents array
+    const ev = allEvents.find(e => e.id === eventId);
+    if (ev) {
+      ev.allow_client_download  = data.allow_client_download;
+      ev.allow_visitor_download = data.allow_visitor_download;
+    }
+    // Re-apply filters and re-render the table
+    applyFilters();
+    showBanner(`${type === 'client' ? 'Client' : 'Visitor'} download ${newValue ? 'enabled' : 'disabled'} ✓`, 'ok');
+  } catch(e) {
+    showBanner('Network error', 'err');
+  }
+}
+
+
 
 function setEventsView(view){
   eventsView=view;
@@ -407,14 +461,22 @@ function renderQueue(){
   c.innerHTML=uploadQueue.map((item,i)=>`
     <div class="queue-item">
       <div class="queue-item-name" title="${item.file.name}">${item.file.name}</div>
-      <div class="queue-status s-${item.status}">
-        ${item.status==='pending'?'Waiting':
+      <div class="queue-status s-${item.status}" style="display:flex;align-items:center;gap:6px">
+        <span>${item.status==='pending'?'Waiting':
           item.status==='uploading'?'<div class="spinner"></div>':
           item.status==='ok'?(item.faces!==null?item.faces+' face'+(item.faces!==1?'s':''):'✓'):
           item.status==='skipped'?'Duplicate':
-          item.error||'Error'}
+          item.error||'Error'}</span>
+        ${item.status==='error'?`<button onclick="retrySingle(${i})" style="font-size:11px;padding:2px 8px;border-radius:12px;background:rgba(99,102,241,0.15);border:1px solid rgba(99,102,241,0.4);color:#818cf8;cursor:pointer;white-space:nowrap">↻ Retry</button>`:''}
       </div>
     </div>`).join('');
+  // Show/hide Retry-all button
+  const retryAllBtn=document.getElementById('retry-all-btn');
+  if(retryAllBtn){
+    const errCount=uploadQueue.filter(q=>q.status==='error').length;
+    retryAllBtn.style.display=errCount>0?'inline-flex':'none';
+    retryAllBtn.textContent=`↻ Retry failed (${errCount})`;
+  }
 }
 
 function clearQueue(){
@@ -423,34 +485,62 @@ function clearQueue(){
   document.getElementById('file-input').value='';
 }
 
+// Per-batch fetch with up to maxAttempts retries and a 120-second hard timeout.
+async function _adminUploadBatch(formData, eventId){
+  const MAX_ATTEMPTS=3;
+  for(let attempt=1;attempt<=MAX_ATTEMPTS;attempt++){
+    const controller=new AbortController();
+    const timer=setTimeout(()=>controller.abort(),120000);
+    try{
+      const r=await fetch(`${API}/upload/${eventId}`,{
+        method:'POST',
+        headers:{'x-admin-key':adminKey},
+        body:formData,
+        signal:controller.signal
+      });
+      clearTimeout(timer);
+      return r;
+    }catch(err){
+      clearTimeout(timer);
+      if(attempt===MAX_ATTEMPTS) throw err;
+      await new Promise(r=>setTimeout(r,2000*attempt)); // 2s, 4s back-off
+    }
+  }
+}
+
 async function startUpload(){
   if(!currentEvent||!uploadQueue.length) return;
+  // Only process pending items (allows Retry-all to re-run without re-adding files)
+  if(!uploadQueue.some(q=>q.status==='pending')) return;
   const btn=document.getElementById('start-btn');
   btn.disabled=true; btn.textContent='Uploading…';
   uploadErrors=0;
   const progBar=document.getElementById('progress-bar');
   progBar.classList.add('visible');
   let completed=0;
-  const total=uploadQueue.length;
+  const total=uploadQueue.filter(q=>q.status==='pending').length;
   const batchSize=5;
   for(let i=0;i<uploadQueue.length;i+=batchSize){
     const batch=uploadQueue.slice(i,i+batchSize);
+    const pendingInBatch=batch.filter(q=>q.status==='pending');
+    if(!pendingInBatch.length) continue;
     const form=new FormData();
-    batch.forEach((item,idx)=>{ form.append('files',item.file); uploadQueue[i+idx].status='uploading'; });
+    pendingInBatch.forEach(q=>{ form.append('files',q.file); q.status='uploading'; });
     renderQueue();
     try{
-      const r=await fetch(`${API}/upload/${currentEvent.id}`,{method:'POST',headers:{'x-admin-key':adminKey},body:form});
+      const r=await _adminUploadBatch(form,currentEvent.id);
       const data=await r.json();
-      (data.results||[]).forEach((res,idx)=>{
-        const q=uploadQueue[i+idx];
-        if(res.status==='ok'){ q.status='ok'; q.faces=res.facesIndexed; }
-        else if(res.status==='skipped'){ q.status='skipped'; }
-        else{ q.status='error'; q.error=res.error||'Failed'; uploadErrors++; }
+      let ri=0;
+      pendingInBatch.forEach(q=>{
+        const res=data.results?.[ri++];
+        if(res?.status==='ok'){ q.status='ok'; q.faces=res.facesIndexed; }
+        else if(res?.status==='skipped'){ q.status='skipped'; }
+        else{ q.status='error'; q.error=res?.error||'Failed'; uploadErrors++; }
       });
-    }catch{
-      batch.forEach((_,idx)=>{ uploadQueue[i+idx].status='error'; uploadQueue[i+idx].error='Network error'; uploadErrors++; });
+    }catch(err){
+      pendingInBatch.forEach(q=>{ q.status='error'; q.error='Network error'; uploadErrors++; });
     }
-    completed+=batch.length;
+    completed+=pendingInBatch.length;
     const pct=Math.round(completed/total*100);
     document.getElementById('progress-fill').style.width=pct+'%';
     document.getElementById('progress-text').textContent=`${completed} / ${total} (${pct}%)`;
@@ -466,6 +556,33 @@ async function startUpload(){
   setTimeout(()=>progBar.classList.remove('visible'),3000);
   loadPhotos();
 }
+
+// Retry a single errored file by index
+function retrySingle(idx){
+  if(uploadQueue[idx]) { uploadQueue[idx].status='pending'; uploadQueue[idx].error=null; }
+  renderQueue();
+  startUpload();
+}
+
+// Reset all errored items to pending and restart upload
+function retryAllFailed(){
+  uploadQueue.forEach(q=>{ if(q.status==='error'){ q.status='pending'; q.error=null; } });
+  renderQueue();
+  startUpload();
+}
+
+// Auto-resume when the browser tab becomes visible again (phone call / app switch recovery)
+document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState!=='visible') return;
+  // Any item stuck as 'uploading' means the loop was frozen — reset to pending
+  const stalled=uploadQueue.filter(q=>q.status==='uploading');
+  if(stalled.length){
+    stalled.forEach(q=>{ q.status='pending'; q.error=null; });
+    renderQueue();
+    showBanner('📶 Connection restored — resuming upload…','ok');
+    startUpload();
+  }
+});
 
 // ── Library ──
 async function loadPhotos(){

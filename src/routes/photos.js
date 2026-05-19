@@ -25,7 +25,12 @@ router.get('/:eventId/photos', requireUser, validateUuid('eventId'), async (req,
         return res.status(403).json({ error: 'No access to this event' });
       }
     }
-    const eventResult = await db.query('SELECT * FROM events WHERE id = $1', [eventId]);
+    const eventResult = await db.query(
+      `SELECT id, name, bucket_name, jpeg_quality, is_collaborative,
+              allow_client_download, allow_visitor_download
+       FROM events WHERE id = $1`,
+      [eventId]
+    );
     if (eventResult.rows.length === 0) {
       return res.status(404).json({ error: 'Event not found' });
     }
@@ -52,15 +57,17 @@ router.get('/:eventId/photos', requireUser, validateUuid('eventId'), async (req,
       [eventId]
     );
 
+    // Performance: generate ONLY thumbnail URLs at list time.
+    // Full-resolution URLs are fetched on-demand via GET /events/:eventId/photos/:photoId/url
+    // This cuts AWS SDK calls by ~50% and halves the response time for large galleries.
     const photos = await Promise.all(photosResult.rows.map(async p => {
-      const thumbUrl = await getPresignedUrl(event.bucket_name, `thumb_${p.rustfs_object_id}`);
-      const fullUrl = await getPresignedUrl(event.bucket_name, p.rustfs_object_id);
-      return { ...p, thumbUrl, fullUrl };
+      const thumbUrl = await getPresignedUrl(event.bucket_name, `thumb_${p.rustfs_object_id}`, 'inline');
+      return { ...p, thumbUrl };
     }));
 
     res.json({
       event,
-      photos: photos,
+      photos,
       total: photos.length,
     });
   } catch (err) {
@@ -161,7 +168,7 @@ router.delete('/:eventId/photos/:photoId', async (req, res) => {
 router.get('/:eventId/photos/general', requireManager, validateUuid('eventId'), async (req, res) => {
   const { eventId } = req.params;
   try {
-    const eventResult = await db.query('SELECT * FROM events WHERE id = $1', [eventId]);
+    const eventResult = await db.query('SELECT id, name, bucket_name FROM events WHERE id = $1', [eventId]);
     if (eventResult.rows.length === 0) return res.status(404).json({ error: 'Event not found' });
     const event = eventResult.rows[0];
 
@@ -174,8 +181,8 @@ router.get('/:eventId/photos/general', requireManager, validateUuid('eventId'), 
     );
 
     const photos = await Promise.all(photosResult.rows.map(async p => {
-      const thumbUrl = await getPresignedUrl(event.bucket_name, `thumb_${p.rustfs_object_id}`);
-      const fullUrl  = await getPresignedUrl(event.bucket_name, p.rustfs_object_id);
+      const thumbUrl = await getPresignedUrl(event.bucket_name, `thumb_${p.rustfs_object_id}`, 'inline');
+      const fullUrl  = await getPresignedUrl(event.bucket_name, p.rustfs_object_id, 'inline');
       return { ...p, thumbUrl, fullUrl };
     }));
 
@@ -183,6 +190,75 @@ router.get('/:eventId/photos/general', requireManager, validateUuid('eventId'), 
   } catch (err) {
     console.error('List general photos error:', err.message);
     res.status(500).json({ error: 'Failed to list general photos' });
+  }
+});
+
+/**
+ * GET /events/:eventId/photos/:photoId/url
+ * On-demand full-resolution presigned URL for a single photo.
+ * Multi-auth: accepts visitor JWT, collab member JWT, user (client) JWT, manager JWT, admin key.
+ * This is the performance key — the list endpoint only returns thumbs; the lightbox
+ * calls this endpoint when it actually needs to display the full image.
+ */
+router.get('/:eventId/photos/:photoId/url', validateUuid('eventId', 'photoId'), async (req, res) => {
+  const { eventId, photoId } = req.params;
+
+  // Multi-auth: resolve who is calling
+  const jwt = require('jsonwebtoken');
+  const authHeader = req.headers['authorization'];
+
+  // Allow admin key
+  const adminKey = req.headers['x-admin-key'];
+  if (!adminKey && (!authHeader || !authHeader.startsWith('Bearer '))) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  let isAuthorized = false;
+
+  if (adminKey && adminKey === process.env.ADMIN_API_KEY) {
+    isAuthorized = true;
+  } else {
+    let payload;
+    try { payload = jwt.verify(authHeader.slice(7), process.env.JWT_SECRET); }
+    catch { return res.status(401).json({ error: 'Unauthorized — invalid or expired token' }); }
+
+    if (payload.role === 'admin' || payload.role === 'manager') {
+      isAuthorized = true;
+    } else if (payload.role === 'visitor' && payload.eventId === eventId) {
+      // Anonymous visitor with token scoped to this event
+      isAuthorized = true;
+    } else if (payload.role === 'user') {
+      // Client or collab member — verify event access
+      const access = await db.query(
+        'SELECT 1 FROM event_access WHERE user_id = $1 AND event_id = $2',
+        [payload.userId, eventId]
+      ).catch(() => ({ rows: [] }));
+      isAuthorized = access.rows.length > 0;
+    }
+  }
+
+  if (!isAuthorized) return res.status(403).json({ error: 'Forbidden' });
+
+  try {
+    const photoResult = await db.query(
+      `SELECT ip.rustfs_object_id, e.bucket_name
+       FROM indexed_photos ip
+       JOIN events e ON e.id = ip.event_id
+       WHERE ip.id = $1 AND ip.event_id = $2`,
+      [photoId, eventId]
+    );
+    if (!photoResult.rows.length) return res.status(404).json({ error: 'Photo not found' });
+
+    const { rustfs_object_id, bucket_name } = photoResult.rows[0];
+    // Full-resolution URL uses 'inline' disposition so browsers can display it in-page
+    const fullUrl  = await getPresignedUrl(bucket_name, rustfs_object_id, 'inline');
+    // Also return thumb for fallback placeholder
+    const thumbUrl = await getPresignedUrl(bucket_name, `thumb_${rustfs_object_id}`, 'inline');
+
+    res.json({ fullUrl, thumbUrl });
+  } catch (err) {
+    console.error('On-demand photo URL error:', err.message);
+    res.status(500).json({ error: 'Failed to generate photo URL' });
   }
 });
 

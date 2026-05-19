@@ -164,3 +164,14 @@ input:focus,select:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(76
 /* Admin album read-only grid */
 #admin-album-library .photo-grid .photo-thumb{cursor:default}
 
+/* Download permission pills (events list view) */
+.dl-pill{height:26px;padding:0 10px;font-size:11px;font-weight:600;border-radius:20px;border:none;cursor:pointer;transition:background .2s,transform .1s;white-space:nowrap}
+.dl-pill-on{background:rgba(15,110,86,.15);color:#0F6E56;border:1px solid rgba(15,110,86,.3)}
+.dl-pill-off{background:rgba(162,45,45,.12);color:#A32D2D;border:1px solid rgba(162,45,45,.25)}
+.dl-pill-on:hover{background:rgba(15,110,86,.25)}
+.dl-pill-off:hover{background:rgba(162,45,45,.2)}
+.dl-pill:active{transform:scale(.95)}
+@media(prefers-color-scheme:dark){
+  .dl-pill-on{background:rgba(29,158,117,.18);color:#1D9E75;border-color:rgba(29,158,117,.35)}
+  .dl-pill-off{background:rgba(226,75,74,.15);color:#E24B4A;border-color:rgba(226,75,74,.3)}
+}

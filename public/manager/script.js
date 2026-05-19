@@ -286,6 +286,7 @@ async function openEvent(eventId){
       </div>
       <div id="upload-actions" style="display:none;gap:8px;margin-top:1rem;flex-wrap:wrap">
         <button class="btn btn-primary" id="start-btn" onclick="startUpload()">Upload all</button>
+        <button class="btn btn-sm" id="retry-all-btn" onclick="retryAllFailed()" style="display:none;align-items:center;gap:4px;background:rgba(99,102,241,0.12);border:1px solid rgba(99,102,241,0.35);color:#818cf8">↻ Retry failed</button>
         <button class="btn" onclick="clearQueue()">Clear</button>
       </div>
       <div id="upload-queue" class="upload-queue"></div>`;
@@ -293,6 +294,8 @@ async function openEvent(eventId){
     // Re-attach drag events
     attachUploadZone();
     renderLibrary(photos);
+    // Render download permission toggles panel
+    renderDownloadPermissionsPanel();
     // QR renders only when user clicks the QR tab — never block photo loading
     clearInterval(syncInterval);
     syncInterval = setInterval(()=>{ syncFavorites(); syncAlbum(); }, 10000);
@@ -303,6 +306,102 @@ async function openEvent(eventId){
     }
   }
 }
+
+/**
+ * Renders (or refreshes) the download permissions panel in the manager event detail.
+ * Placed right above the tabs — injected into a dedicated anchor div.
+ */
+function renderDownloadPermissionsPanel() {
+  if (!currentEvent) return;
+  let panel = document.getElementById('mgr-dl-perm-panel');
+  if (!panel) {
+    // Insert just before the tabs div
+    const tabs = document.querySelector('#event-detail .tabs');
+    if (!tabs) return;
+    panel = document.createElement('div');
+    panel.id = 'mgr-dl-perm-panel';
+    tabs.parentNode.insertBefore(panel, tabs);
+  }
+
+  const clientOn  = currentEvent.allow_client_download  !== false;
+  const visitorOn = currentEvent.allow_visitor_download !== false;
+
+  panel.innerHTML = `
+    <div class="dl-perm-panel">
+      <div class="dl-perm-header">
+        <span class="dl-perm-title">📥 Download Permissions</span>
+        <span class="dl-perm-sub">Control who can download photos from this event</span>
+      </div>
+      <div class="dl-perm-toggles">
+        <div class="dl-perm-row">
+          <div class="dl-perm-info">
+            <span class="dl-perm-label">👤 Client Downloads</span>
+            <span class="dl-perm-desc">Allow clients to download photos</span>
+          </div>
+          <button id="mgr-toggle-client" class="dl-toggle ${clientOn?'on':''}"
+            onclick="toggleDownloadPermission('client')" title="${clientOn?'Click to disable':'Click to enable'}">
+            <span class="dl-toggle-knob"></span>
+          </button>
+          <span class="dl-perm-status ${clientOn?'status-on':'status-off'}">${clientOn?'Enabled':'Disabled'}</span>
+        </div>
+        <div class="dl-perm-divider"></div>
+        <div class="dl-perm-row">
+          <div class="dl-perm-info">
+            <span class="dl-perm-label">🔍 Visitor Downloads</span>
+            <span class="dl-perm-desc">Allow visitors & collab members to download</span>
+          </div>
+          <button id="mgr-toggle-visitor" class="dl-toggle ${visitorOn?'on':''}"
+            onclick="toggleDownloadPermission('visitor')" title="${visitorOn?'Click to disable':'Click to enable'}">
+            <span class="dl-toggle-knob"></span>
+          </button>
+          <span class="dl-perm-status ${visitorOn?'status-on':'status-off'}">${visitorOn?'Enabled':'Disabled'}</span>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+/**
+ * Toggles a download permission (client or visitor) for the current event.
+ * Calls PATCH /events/:id/download-permissions and re-renders the panel on success.
+ */
+async function toggleDownloadPermission(type) {
+  if (!currentEvent) return;
+  const btn = document.getElementById(`mgr-toggle-${type}`);
+  if (btn) { btn.disabled = true; btn.style.opacity = '0.6'; }
+
+  const field = type === 'client' ? 'allow_client_download' : 'allow_visitor_download';
+  const newValue = !(currentEvent[field] !== false); // flip
+
+  try {
+    const payload = type === 'client'
+      ? { allowClientDownload: newValue }
+      : { allowVisitorDownload: newValue };
+
+    const r = await apiFetch(`/events/${currentEvent.id}/download-permissions`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      showBanner(d.error || 'Failed to update permission', 'err');
+      return;
+    }
+    const data = await r.json();
+    // Update local state
+    currentEvent.allow_client_download  = data.allow_client_download;
+    currentEvent.allow_visitor_download = data.allow_visitor_download;
+    renderDownloadPermissionsPanel();
+    showBanner(`${type === 'client' ? 'Client' : 'Visitor'} download ${newValue ? 'enabled' : 'disabled'} ✓`, 'ok');
+  } catch(e) {
+    showBanner('Network error updating permission', 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.style.opacity = ''; }
+  }
+}
+
+
 
 function showAccessRevoked() {
   document.getElementById('revoked-modal').style.display='flex';
@@ -611,58 +710,84 @@ function renderQueue(){
   c.innerHTML=uploadQueue.map((q,i)=>`
     <div class="queue-item">
       <div class="queue-item-name">${esc(q.file.name)}</div>
-      <div class="queue-status s-${q.status}">
-        ${q.status==='uploading'?'Uploading…':
+      <div class="queue-status s-${q.status}" style="display:flex;align-items:center;gap:6px">
+        <span>${q.status==='uploading'?'Uploading…':
           q.status==='ok'?(q.faces!==undefined&&q.faces!==null?q.faces+' face'+(q.faces!==1?'s':''):'✓ Done'):
           q.status==='skipped'?'Duplicate':
           q.status==='error'?'✕ Error':
-          q.status}
+          q.status}</span>
+        ${q.status==='error'?`<button onclick="retrySingle(${i})" style="font-size:11px;padding:2px 8px;border-radius:12px;background:rgba(99,102,241,0.15);border:1px solid rgba(99,102,241,0.4);color:#818cf8;cursor:pointer;white-space:nowrap">↻ Retry</button>`:''}
       </div>
     </div>
   `).join('');
+  // Show/hide Retry-all button
+  const retryAllBtn=document.getElementById('retry-all-btn');
+  if(retryAllBtn){
+    const errCount=uploadQueue.filter(q=>q.status==='error').length;
+    retryAllBtn.style.display=errCount>0?'inline-flex':'none';
+    retryAllBtn.textContent=`↻ Retry failed (${errCount})`;
+  }
+}
+
+// Per-batch fetch with up to 3 retries and a 120-second hard timeout.
+async function _mgrUploadBatch(formData, eventId){
+  const MAX_ATTEMPTS=3;
+  for(let attempt=1;attempt<=MAX_ATTEMPTS;attempt++){
+    const controller=new AbortController();
+    const timer=setTimeout(()=>controller.abort(),120000);
+    try{
+      const r=await apiFetch(`/upload/${eventId}`,{method:'POST',body:formData,signal:controller.signal});
+      clearTimeout(timer);
+      return r;
+    }catch(err){
+      clearTimeout(timer);
+      if(['ACCESS_REVOKED','SESSION_EXPIRED'].includes(err?.message)) throw err;
+      if(attempt===MAX_ATTEMPTS) throw err;
+      await new Promise(r=>setTimeout(r,2000*attempt));
+    }
+  }
 }
 
 async function startUpload(){
   if(!currentEvent||!uploadQueue.length)return;
+  if(!uploadQueue.some(q=>q.status==='pending')) return;
   uploadCancelled=false;
   document.getElementById('start-btn').disabled=true;
   const progBar = document.getElementById('progress-bar');
   progBar.classList.add('visible');
   let done=0;
-  const total=uploadQueue.length;
+  const total=uploadQueue.filter(q=>q.status==='pending').length;
   uploadErrors=0;
   const batchSize=5;
-  for(let i=0;i<total;i+=batchSize){
+  for(let i=0;i<uploadQueue.length;i+=batchSize){
     if(uploadCancelled)break;
     const batch=uploadQueue.slice(i,i+batchSize);
-    const pendingBatch = batch.filter(q=>q.status==='pending');
+    const pendingBatch=batch.filter(q=>q.status==='pending');
     if(!pendingBatch.length) continue;
     const fd=new FormData();
-    batch.forEach((q)=>{
-      if(q.status==='pending') { fd.append('files',q.file); q.status='uploading'; }
-    });
+    pendingBatch.forEach(q=>{ fd.append('files',q.file); q.status='uploading'; });
     renderQueue();
     try{
-      const res=await apiFetch(`/upload/${currentEvent.id}`,{method:'POST',body:fd});
+      const res=await _mgrUploadBatch(fd,currentEvent.id);
       if(!res.ok){
-        batch.forEach(q => { if(q.status==='uploading') { q.status='error'; uploadErrors++; } });
+        pendingBatch.forEach(q=>{ if(q.status==='uploading'){ q.status='error'; uploadErrors++; } });
       } else {
         const data=await res.json();
         let resultIdx = 0;
-        batch.forEach(q => {
-          if(q.status === 'uploading') {
+        pendingBatch.forEach(q=>{
+          if(q.status==='uploading'){
             const result=data.results?.[resultIdx++];
-            if (result?.status==='ok') { q.status='ok'; q.faces=result.facesIndexed; }
-            else if (result?.status==='skipped') { q.status='skipped'; }
-            else { q.status='error'; uploadErrors++; }
+            if(result?.status==='ok'){ q.status='ok'; q.faces=result.facesIndexed; }
+            else if(result?.status==='skipped'){ q.status='skipped'; }
+            else{ q.status='error'; uploadErrors++; }
           }
         });
       }
     }catch(e){
-      if(['ACCESS_REVOKED', 'SESSION_EXPIRED'].includes(e.message)) break;
-      batch.forEach(q => { if(q.status==='uploading') { q.status='error'; uploadErrors++; } });
+      if(['ACCESS_REVOKED','SESSION_EXPIRED'].includes(e.message)) break;
+      pendingBatch.forEach(q=>{ if(q.status==='uploading'){ q.status='error'; uploadErrors++; } });
     }
-    done += batch.length;
+    done += pendingBatch.length;
     if(done>total) done=total;
     const pct=Math.round((done/total)*100);
     document.getElementById('progress-fill').style.width=pct+'%';
@@ -688,6 +813,32 @@ async function startUpload(){
 function cancelUpload(){ uploadCancelled=true; showBanner('Upload cancelled','warn'); }
 function clearQueue(){ uploadQueue=[]; uploadErrors=0; renderQueue(); document.getElementById('upload-actions').style.display='none'; document.getElementById('progress-bar').classList.remove('visible'); }
 function closeUploadDone(){ document.getElementById('upload-done-modal').classList.remove('open'); }
+
+// Retry a single errored file
+function retrySingle(idx){
+  if(uploadQueue[idx]){ uploadQueue[idx].status='pending'; uploadQueue[idx].error=null; }
+  renderQueue();
+  startUpload();
+}
+
+// Reset all errored items to pending and restart
+function retryAllFailed(){
+  uploadQueue.forEach(q=>{ if(q.status==='error'){ q.status='pending'; q.error=null; } });
+  renderQueue();
+  startUpload();
+}
+
+// Auto-resume when tab becomes visible after phone call / app switch
+document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState!=='visible') return;
+  const stalled=uploadQueue.filter(q=>q.status==='uploading');
+  if(stalled.length){
+    stalled.forEach(q=>{ q.status='pending'; q.error=null; });
+    renderQueue();
+    showBanner('📶 Connection restored — resuming upload…','ok');
+    startUpload();
+  }
+});
 
 function attachUploadZone(){
   const uz=document.getElementById('upload-zone');

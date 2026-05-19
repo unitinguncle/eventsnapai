@@ -119,6 +119,8 @@
             <th onclick="sortEvents('created_at')">Created <span id="sort-created_at" class="sort-icon"></span></th>
             <th onclick="sortEvents('photo_count')">Photos <span id="sort-photo_count" class="sort-icon"></span></th>
             <th title="JPEG quality used for uploads">Quality</th>
+            <th title="Client photo download permission" style="text-align:center">Client DL</th>
+            <th title="Visitor photo download permission" style="text-align:center">Visitor DL</th>
             <th style="text-align:right">Actions</th>
           </tr>
         </thead>
@@ -163,6 +165,7 @@
       </div>
       <div id="upload-actions" style="display:none;gap:8px;margin-top:1rem;flex-wrap:wrap">
         <button class="btn btn-primary" id="start-btn" onclick="startUpload()">Upload all</button>
+        <button class="btn btn-sm" id="retry-all-btn" onclick="retryAllFailed()" style="display:none;align-items:center;gap:4px;background:rgba(99,102,241,0.12);border:1px solid rgba(99,102,241,0.35);color:#818cf8">↻ Retry failed</button>
         <button class="btn" onclick="clearQueue()">Clear</button>
       </div>
       <div id="upload-queue" class="upload-queue"></div>

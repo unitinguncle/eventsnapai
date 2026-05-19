@@ -246,3 +246,22 @@ body{font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
 .m-queue-name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
 .m-queue-status{font-size:12px;font-weight:500;flex-shrink:0}
 .s-ok{color:var(--ok)}.s-error{color:var(--err)}.s-uploading{color:var(--accent)}.s-skipped{color:var(--warn)}
+/* Lightbox image wrapper + async loading spinner */
+.lb-img-wrap{position:relative;display:flex;align-items:center;justify-content:center;max-width:calc(100% - 100px);max-height:75vh}
+.lb-img-wrap img{max-width:100%;max-height:75vh;border-radius:var(--r);object-fit:contain;user-select:none;-webkit-user-drag:none;transition:opacity .3s ease}
+.lb-img-loading{opacity:.4}
+.lb-img-loaded{opacity:1}
+.lb-spinner{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;z-index:5}
+.lb-spinner-ring{width:44px;height:44px;border:3px solid rgba(255,255,255,.2);border-top-color:#fff;border-radius:50%;animation:spin .75s linear infinite}
+/* Download-blocked modal */
+#download-blocked-modal{display:none;position:fixed;inset:0;z-index:9999;align-items:center;justify-content:center}
+#download-blocked-modal.open{display:flex}
+.dlb-overlay{position:absolute;inset:0;background:rgba(0,0,0,.65);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+.dlb-card{position:relative;z-index:1;background:var(--surface);border:.5px solid var(--border-s);border-radius:20px;padding:2rem 2rem 1.75rem;max-width:340px;width:90%;text-align:center;box-shadow:0 24px 64px rgba(0,0,0,.35);animation:dlbIn .25s cubic-bezier(.34,1.56,.64,1) both}
+@keyframes dlbIn{from{opacity:0;transform:scale(.88) translateY(16px)}to{opacity:1;transform:none}}
+.dlb-icon{font-size:44px;margin-bottom:.75rem}
+.dlb-title{font-size:17px;font-weight:700;color:var(--text);margin-bottom:.5rem}
+.dlb-msg{font-size:13px;color:var(--muted);line-height:1.6;margin-bottom:1.5rem}
+.dlb-btn{height:40px;padding:0 24px;border-radius:var(--r);border:none;background:var(--accent);color:#fff;font-size:14px;font-weight:600;cursor:pointer;transition:opacity .15s}
+.dlb-btn:hover{opacity:.88}
+

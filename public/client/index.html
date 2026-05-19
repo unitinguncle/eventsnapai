@@ -173,11 +173,17 @@
 <div class="lb" id="lb">
   <button class="lb-close" onclick="closeLb()">✕</button>
   <button id="lb-prev" class="lb-nav lb-nav-prev" onclick="lbNavigate(-1)" style="display:none">❮</button>
-  <img id="lb-img" src="" alt="Photo">
+  <div class="lb-img-wrap">
+    <img id="lb-img" src="" alt="Photo">
+    <!-- Loading spinner: visible while full-res image loads asynchronously -->
+    <div id="lb-spinner" class="lb-spinner" style="display:none">
+      <div class="lb-spinner-ring"></div>
+    </div>
+  </div>
   <button id="lb-next" class="lb-nav lb-nav-next" onclick="lbNavigate(1)" style="display:none">❯</button>
   <div class="lb-bar">
     <button id="lb-fav-btn" class="lb-btn" onclick="toggleLbFav()">♡ Favorite</button>
-    <button class="lb-btn" onclick="downloadUrl(currentLbUrl,'photo.jpg')">⬇ Download</button>
+    <button id="lb-download-btn" class="lb-btn" onclick="downloadCurrentPhoto()">⬇ Download</button>
     <button class="lb-btn" onclick="closeLb()">Close</button>
   </div>
 </div>

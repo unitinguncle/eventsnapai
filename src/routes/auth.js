@@ -39,12 +39,39 @@ router.post('/login', async (req, res) => {
       return res.status(401).json({ error: 'Invalid username or password' });
     }
 
+    let collabInfo = { isCollabMember: false };
+    if (user.role === 'user') {
+      const collabResult = await db.query(
+        `SELECT e.id as event_id, e.name as event_name, ea.can_upload
+         FROM event_access ea
+         JOIN events e ON e.id = ea.event_id
+         WHERE ea.user_id = $1 AND e.is_collaborative = true
+         LIMIT 1`,
+        [user.id]
+      );
+      if (collabResult.rows.length > 0) {
+        collabInfo = {
+          isCollabMember: true,
+          eventId: collabResult.rows[0].event_id,
+          eventName: collabResult.rows[0].event_name,
+          canUpload: collabResult.rows[0].can_upload
+        };
+      }
+    }
+
+    const tokenPayload = {
+      userId:   user.id,
+      username: user.username,
+      role:     user.role,
+    };
+    if (collabInfo.isCollabMember) {
+      tokenPayload.eventId = collabInfo.eventId;
+      tokenPayload.canUpload = collabInfo.canUpload;
+      tokenPayload.displayName = user.display_name;
+    }
+
     const token = jwt.sign(
-      {
-        userId:   user.id,
-        username: user.username,
-        role:     user.role,
-      },
+      tokenPayload,
       process.env.JWT_SECRET,
       { expiresIn: process.env.JWT_EXPIRES_IN || '6h' }
     );
@@ -56,6 +83,7 @@ router.post('/login', async (req, res) => {
         username:    user.username,
         displayName: user.display_name,
         role:        user.role,
+        ...collabInfo
       },
     });
   } catch (err) {
@@ -88,6 +116,27 @@ router.get('/me', async (req, res) => {
     }
 
     const user = result.rows[0];
+
+    let collabInfo = { isCollabMember: false };
+    if (user.role === 'user') {
+      const collabResult = await db.query(
+        `SELECT e.id as event_id, e.name as event_name, ea.can_upload
+         FROM event_access ea
+         JOIN events e ON e.id = ea.event_id
+         WHERE ea.user_id = $1 AND e.is_collaborative = true
+         LIMIT 1`,
+        [user.id]
+      );
+      if (collabResult.rows.length > 0) {
+        collabInfo = {
+          isCollabMember: true,
+          eventId: collabResult.rows[0].event_id,
+          eventName: collabResult.rows[0].event_name,
+          canUpload: collabResult.rows[0].can_upload
+        };
+      }
+    }
+
     res.json({
       id:          user.id,
       username:    user.username,
@@ -96,6 +145,7 @@ router.get('/me', async (req, res) => {
       featureManualCompression: user.feature_manual_compression,
       featureAlbum:             user.feature_album,
       featureCollabEvents:      user.feature_collab_events,
+      ...collabInfo
     });
   } catch (err) {
     return res.status(401).json({ error: 'Invalid or expired token' });

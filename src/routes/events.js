@@ -62,7 +62,9 @@ router.get('/', requireAdmin, async (req, res) => {
   try {
     const result = await db.query(`
       SELECT
-        e.*,
+        e.id, e.name, e.bucket_name, e.compreface_app_id, e.recognition_api_key,
+        e.detection_api_key, e.owner_id, e.jpeg_quality, e.is_collaborative,
+        e.allow_client_download, e.allow_visitor_download, e.created_at,
         u.display_name AS owner_name,
         u.username     AS owner_username,
         COALESCE(ic.photo_count, 0) AS photo_count
@@ -74,7 +76,7 @@ router.get('/', requireAdmin, async (req, res) => {
         GROUP BY event_id
       ) ic ON ic.event_id = e.id
       ORDER BY e.created_at DESC
-    `); // e.* already includes jpeg_quality from the schema
+    `);
     res.json(result.rows);
   } catch (err) {
     console.error('List events error:', err.message);
@@ -91,15 +93,23 @@ router.get('/my', requireUser, async (req, res) => {
   try {
     let result;
     if (req.userRole === 'admin') {
-      result = await db.query('SELECT * FROM events ORDER BY created_at DESC'); // includes jpeg_quality
+      result = await db.query(
+        `SELECT id, name, bucket_name, compreface_app_id, recognition_api_key,
+                detection_api_key, owner_id, jpeg_quality, is_collaborative,
+                allow_client_download, allow_visitor_download, created_at
+         FROM events ORDER BY created_at DESC`
+      );
     } else {
       result = await db.query(
-        `SELECT e.* FROM events e
+        `SELECT e.id, e.name, e.bucket_name, e.compreface_app_id, e.recognition_api_key,
+                e.detection_api_key, e.owner_id, e.jpeg_quality, e.is_collaborative,
+                e.allow_client_download, e.allow_visitor_download, e.created_at
+         FROM events e
          JOIN event_access ea ON ea.event_id = e.id
          WHERE ea.user_id = $1
          ORDER BY e.created_at DESC`,
         [req.user.userId]
-      ); // e.* includes jpeg_quality
+      );
     }
     res.json(result.rows);
   } catch (err) {
@@ -273,7 +283,12 @@ router.get('/:eventId/clients', requireManager, validateUuid('eventId'), async (
 router.get('/:eventId/token', validateUuid('eventId'), async (req, res) => {
   const { eventId } = req.params;
   try {
-    const result = await db.query('SELECT id, name, is_collaborative, jpeg_quality FROM events WHERE id = $1', [eventId]);
+    const result = await db.query(
+      `SELECT id, name, is_collaborative, jpeg_quality,
+              allow_client_download, allow_visitor_download
+       FROM events WHERE id = $1`,
+      [eventId]
+    );
     if (result.rows.length === 0) {
       return res.status(404).json({ error: 'Event not found' });
     }
@@ -282,13 +297,94 @@ router.get('/:eventId/token', validateUuid('eventId'), async (req, res) => {
     // For collaborative events, return the flag so the visitor page shows the login gate
     // instead of issuing an anonymous visitor token.
     if (event.is_collaborative) {
-      return res.json({ isCollaborative: true, event: { id: event.id, name: event.name, jpeg_quality: jpegQuality } });
+      return res.json({
+        isCollaborative: true,
+        event: {
+          id: event.id,
+          name: event.name,
+          jpeg_quality: jpegQuality,
+          allow_visitor_download: event.allow_visitor_download,
+        }
+      });
     }
     const token = issueVisitorToken(eventId);
-    res.json({ token, isCollaborative: false, event: { id: event.id, name: event.name, jpeg_quality: jpegQuality } });
+    res.json({
+      token,
+      isCollaborative: false,
+      event: {
+        id: event.id,
+        name: event.name,
+        jpeg_quality: jpegQuality,
+        allow_visitor_download: event.allow_visitor_download,
+      }
+    });
   } catch (err) {
     console.error('Token issue error:', err.message);
     res.status(500).json({ error: 'Failed to issue token' });
+  }
+});
+
+/**
+ * PATCH /events/:eventId/download-permissions
+ * Manager enables or disables the download button for client and/or visitor logins.
+ * Only managers with event access (or admin) can call this.
+ *
+ * Body: { allowClientDownload?: boolean, allowVisitorDownload?: boolean }
+ */
+router.patch('/:eventId/download-permissions', requireManager, validateUuid('eventId'), async (req, res) => {
+  const { eventId } = req.params;
+  const { allowClientDownload, allowVisitorDownload } = req.body;
+  const userId = req.user?.userId;
+
+  // At least one field must be provided
+  if (allowClientDownload === undefined && allowVisitorDownload === undefined) {
+    return res.status(400).json({ error: 'At least one of allowClientDownload or allowVisitorDownload is required' });
+  }
+  if (allowClientDownload !== undefined && typeof allowClientDownload !== 'boolean') {
+    return res.status(400).json({ error: 'allowClientDownload must be a boolean' });
+  }
+  if (allowVisitorDownload !== undefined && typeof allowVisitorDownload !== 'boolean') {
+    return res.status(400).json({ error: 'allowVisitorDownload must be a boolean' });
+  }
+
+  try {
+    // Managers must have event access; admins bypass this
+    if (req.userRole !== 'admin') {
+      const access = await db.query(
+        'SELECT 1 FROM event_access WHERE user_id = $1 AND event_id = $2',
+        [userId, eventId]
+      );
+      if (!access.rows.length) {
+        return res.status(403).json({ error: 'No access to this event' });
+      }
+    }
+
+    // Build dynamic SET clause based on which fields were provided
+    const updates = [];
+    const values = [];
+    if (allowClientDownload !== undefined) {
+      values.push(allowClientDownload);
+      updates.push(`allow_client_download = $${values.length}`);
+    }
+    if (allowVisitorDownload !== undefined) {
+      values.push(allowVisitorDownload);
+      updates.push(`allow_visitor_download = $${values.length}`);
+    }
+    values.push(eventId);
+
+    const result = await db.query(
+      `UPDATE events SET ${updates.join(', ')} WHERE id = $${values.length} RETURNING allow_client_download, allow_visitor_download`,
+      values
+    );
+
+    if (!result.rows.length) {
+      return res.status(404).json({ error: 'Event not found' });
+    }
+
+    res.json({ success: true, ...result.rows[0] });
+  } catch (err) {
+    console.error('Set download permissions error:', err.message);
+    res.status(500).json({ error: 'Failed to update download permissions' });
   }
 });
 

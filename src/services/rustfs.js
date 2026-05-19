@@ -81,12 +81,17 @@ async function uploadImage(bucketName, objectId, imageBuffer, mimeType) {
  * To guarantee the browser-facing URL always points to the public RustFS
  * address, we sign using a dedicated client built with the public endpoint,
  * then log both the raw signed URL and the env values for debugging.
+ *
+ * @param {string} bucketName
+ * @param {string} objectId
+ * @param {'inline'|'attachment'} [disposition='attachment'] - 'inline' for lightbox viewing,
+ *   'attachment' for explicit file download (triggers browser save dialog).
  */
-async function getPresignedUrl(bucketName, objectId) {
+async function getPresignedUrl(bucketName, objectId, disposition = 'attachment') {
   const command = new GetObjectCommand({
     Bucket: bucketName,
     Key: objectId,
-    ResponseContentDisposition: 'attachment',
+    ResponseContentDisposition: disposition,
   });
 
   const url = await getSignedUrl(signingClient, command, {
@@ -95,6 +100,16 @@ async function getPresignedUrl(bucketName, objectId) {
 
   return url;
 }
+
+/**
+ * Generate a presigned URL with 'attachment' disposition for an explicit user download.
+ * Wraps getPresignedUrl with a forced 'attachment' disposition so the browser
+ * shows a Save dialog instead of displaying the image inline.
+ */
+async function getDownloadUrl(bucketName, objectId) {
+  return getPresignedUrl(bucketName, objectId, 'attachment');
+}
+
 
 /**
  * Generate presigned URLs for multiple objectIds in one event bucket.
@@ -161,4 +176,5 @@ async function deleteObject(bucketName, objectId) {
   await s3.send(new DeleteObjectCommand({ Bucket: bucketName, Key: objectId }));
 }
 
-module.exports = { uploadImage, getPresignedUrl, getPresignedUrls, ensureBucket, checkBucketExists, deleteBucket, deleteObject };
+module.exports = { uploadImage, getPresignedUrl, getDownloadUrl, getPresignedUrls, ensureBucket, checkBucketExists, deleteBucket, deleteObject };
+

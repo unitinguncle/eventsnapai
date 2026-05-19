@@ -38,6 +38,22 @@ async function loginUser() {
     });
     const data = await r.json();
     if (!r.ok) { errEl.textContent = data.error || 'Login failed'; errEl.style.display = 'block'; return; }
+    
+    if (data.user.role === 'user' && data.user.isCollabMember) {
+      sessionStorage.setItem('memberToken', data.token);
+      sessionStorage.setItem('memberInfo', JSON.stringify({
+        id: data.user.id,
+        username: data.user.username,
+        displayName: data.user.displayName,
+        role: data.user.role,
+        eventId: data.user.eventId,
+        eventName: data.user.eventName,
+        canUpload: data.user.canUpload
+      }));
+      window.location.href = `/visitor#${data.user.eventId}`;
+      return;
+    }
+
     sessionStorage.setItem('authToken', data.token);
     sessionStorage.setItem('authUser', JSON.stringify(data.user));
     window.location.href = '/client';
@@ -81,7 +97,25 @@ if (existingToken) {
     .then(user => {
       if (user.role === 'admin') window.location.href = '/admin';
       else if (user.role === 'manager') window.location.href = '/manager';
-      else if (user.role === 'user') window.location.href = '/client';
+      else if (user.role === 'user') {
+        if (user.isCollabMember) {
+          sessionStorage.setItem('memberToken', existingToken);
+          sessionStorage.setItem('memberInfo', JSON.stringify({
+            id: user.id,
+            username: user.username,
+            displayName: user.displayName,
+            role: user.role,
+            eventId: user.eventId,
+            eventName: user.eventName,
+            canUpload: user.canUpload
+          }));
+          sessionStorage.removeItem('authToken');
+          sessionStorage.removeItem('authUser');
+          window.location.href = `/visitor#${user.eventId}`;
+        } else {
+          window.location.href = '/client';
+        }
+      }
     })
     .catch(() => { sessionStorage.removeItem('authToken'); sessionStorage.removeItem('authUser'); });
 }

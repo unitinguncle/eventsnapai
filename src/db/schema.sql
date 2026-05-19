@@ -78,26 +78,30 @@ CREATE TABLE IF NOT EXISTS contact_requests (
 -- Events
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS events (
-  id                   UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
-  name                 TEXT        NOT NULL,
-  bucket_name          TEXT        NOT NULL UNIQUE,
-  compreface_app_id    TEXT,
-  recognition_api_key  TEXT,
-  detection_api_key    TEXT,
-  owner_id             UUID        REFERENCES users(id),
-  jpeg_quality         INTEGER     DEFAULT NULL, -- NULL = use UPLOAD_JPEG_QUALITY env var (default 82)
-  is_collaborative     BOOLEAN     NOT NULL DEFAULT false,
-  created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+  id                     UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+  name                   TEXT        NOT NULL,
+  bucket_name            TEXT        NOT NULL UNIQUE,
+  compreface_app_id      TEXT,
+  recognition_api_key    TEXT,
+  detection_api_key      TEXT,
+  owner_id               UUID        REFERENCES users(id),
+  jpeg_quality           INTEGER     DEFAULT NULL, -- NULL = use UPLOAD_JPEG_QUALITY env var (default 82)
+  is_collaborative       BOOLEAN     NOT NULL DEFAULT false,
+  allow_client_download  BOOLEAN     NOT NULL DEFAULT true,  -- manager can disable client photo downloads
+  allow_visitor_download BOOLEAN     NOT NULL DEFAULT true,  -- manager can disable visitor photo downloads
+  created_at             TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 -- Upgrade guards: add newer columns if upgrading from an older installation
 -- (already included in CREATE TABLE above for fresh installs — no-ops there)
-ALTER TABLE events ADD COLUMN IF NOT EXISTS compreface_app_id   TEXT;
-ALTER TABLE events ADD COLUMN IF NOT EXISTS recognition_api_key TEXT;
-ALTER TABLE events ADD COLUMN IF NOT EXISTS detection_api_key   TEXT;
-ALTER TABLE events ADD COLUMN IF NOT EXISTS owner_id            UUID REFERENCES users(id);
-ALTER TABLE events ADD COLUMN IF NOT EXISTS jpeg_quality        INTEGER DEFAULT NULL;
-ALTER TABLE events ADD COLUMN IF NOT EXISTS is_collaborative     BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS compreface_app_id      TEXT;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS recognition_api_key    TEXT;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS detection_api_key      TEXT;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS owner_id               UUID REFERENCES users(id);
+ALTER TABLE events ADD COLUMN IF NOT EXISTS jpeg_quality           INTEGER DEFAULT NULL;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS is_collaborative        BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS allow_client_download  BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS allow_visitor_download BOOLEAN NOT NULL DEFAULT true;
 
 -- ═══════════════════════════════════════════════════════════════════════════
 -- Indexed Photos
