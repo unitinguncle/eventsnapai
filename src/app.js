@@ -21,6 +21,8 @@ const contactRouter     = require('./routes/contact');
 const feedbackRouter    = require('./routes/feedback');
 const notificationsRouter = require('./routes/notifications');
 const collabRouter        = require('./routes/collab');
+const paymentsRouter      = require('./routes/payments');
+
 
 const { seedAdminUser } = require('./db/seed');
 
@@ -32,7 +34,16 @@ const app = express();
 // rate limiting works correctly and isn't fooled by Cloudflare's IP range.
 app.set('trust proxy', 2);
 
-app.use(helmet({ contentSecurityPolicy: false }));
+app.use(helmet({
+  contentSecurityPolicy: false,
+  // Razorpay checkout opens a cross-origin iframe/window and uses postMessage
+  // to communicate back. COOP: same-origin severs that channel on all browsers.
+  // CORP: same-origin blocks loading cross-origin resources inside the iframe.
+  // Both must be relaxed for the payment SDK to function.
+  crossOriginOpenerPolicy: false,
+  crossOriginResourcePolicy: false,
+}));
+
 
 // ── CORS ─────────────────────────────────────────────────────────────────────
 // React Native mobile clients send NO Origin header — we must allow null-origin
@@ -74,7 +85,9 @@ app.use(morgan(':ts | :method :url  :status  :response-time ms  [:res[content-le
     if (req.path.startsWith('/notifications/my')) return true;
     if (req.path === '/feedback/unread-count') return true;
     if (req.path === '/contact' && req.query.unread) return true;
+    if (req.path === '/payments/my-purchases') return true; // client polls every 2s after payment
     return false;
+
   },
 }));
 
@@ -227,6 +240,8 @@ app.use('/contact',     contactLimiter, contactRouter);
 app.use('/feedback',    feedbackLimiter, feedbackRouter);
 app.use('/notifications', notificationsRouter);
 app.use('/collab',        collabRouter);
+app.use('/payments',      paymentsRouter);
+
 
 app.get('/', (req, res) => res.redirect('/landing'));
 

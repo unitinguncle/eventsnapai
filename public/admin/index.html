@@ -78,6 +78,8 @@
       <button class="top-nav-btn" id="nav-users" onclick="switchSection('users')">Users</button>
       <button class="top-nav-btn" id="nav-feedback" onclick="switchSection('feedback')">Feedback</button>
       <button class="top-nav-btn" id="nav-send-notification" onclick="switchSection('send-notification')">Send Notification</button>
+      <button class="top-nav-btn" id="nav-payments" onclick="switchSection('payments')">💰 Payments</button>
+
     </div>
     <div style="margin-left:auto">
       <button class="top-nav-btn" id="nav-contacts" onclick="switchSection('contacts')" style="opacity:0.7;font-size:12px">Contact Forms</button>
@@ -121,7 +123,9 @@
             <th title="JPEG quality used for uploads">Quality</th>
             <th title="Client photo download permission" style="text-align:center">Client DL</th>
             <th title="Visitor photo download permission" style="text-align:center">Visitor DL</th>
+            <th title="Paid per-photo download" style="text-align:center">Paid DL</th>
             <th style="text-align:right">Actions</th>
+
           </tr>
         </thead>
         <tbody id="events-tbody"></tbody>
@@ -362,7 +366,17 @@
     </table>
   </div><!-- end section-send-notification -->
 
+  <!-- ═══ PAYMENTS SECTION ═══ -->
+  <div id="section-payments" style="display:none">
+    <div class="section-header">
+      <div class="section-title">💰 Payments & Settlements</div>
+      <button class="btn btn-sm" onclick="loadAdminPayments()">↻ Refresh</button>
+    </div>
+    <div id="payments-content"></div>
+  </div><!-- end section-payments -->
+
 </main>
+
 
 <footer style="margin-top: auto; padding: 1.5rem 1rem; text-align: center; border-top: 1px solid var(--border); opacity: 0.8;">
   <div style="font-size: 13px; color: var(--muted); margin-bottom: 6px;">

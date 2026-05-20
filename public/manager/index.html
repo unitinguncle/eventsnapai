@@ -154,7 +154,9 @@
       <button class="tab tab-collab-only" data-tab="members" onclick="switchTab('members')" style="display:none">Members 👥</button>
       <button class="tab tab-normal-only" data-tab="clients" onclick="switchTab('clients')">Clients</button>
       <button class="tab" data-tab="qr" onclick="switchTab('qr')">QR code</button>
+      <button class="tab tab-normal-only" data-tab="revenue" onclick="switchTab('revenue')">💰 Revenue</button>
     </div>
+
 
     <div id="tab-upload">
       <!-- Compression Panel (Premium Feature) — shown above drag-drop box -->
@@ -345,7 +347,12 @@
       </div>
       <p style="font-size:13px;color:var(--muted);margin-top:1rem;text-align:center">Visitors scan this QR code to find their photos at this event.</p>
     </div>
+
+    <div id="tab-revenue" style="display:none">
+      <div id="revenue-content"><!-- populated by renderRevenueTab() --></div>
+    </div>
   </div>
+
 </main>
 </div>
 

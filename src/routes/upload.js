@@ -144,8 +144,23 @@ router.post('/:eventId', requireManagerOrMember, validateUuid('eventId'), (req, 
       const imgW = metadata.width;
       const imgH = metadata.height;
 
-      // Upload to RustFS
+      // Upload to RustFS (master)
       await uploadImage(event.bucket_name, objectId, compressedBuffer, mimeType);
+
+      // Visitor Version Generation (Upload-Time)
+      // 1300px longest edge, Q72 — suitable for Instagram/stories, prevents full-res misuse.
+      // Derived from original file buffer (not master) to avoid double-JPEG compression.
+      try {
+        const visBuffer = await sharp(file.buffer)
+          .rotate()
+          .resize({ width: 1300, height: 1300, fit: 'inside', withoutEnlargement: true })
+          .jpeg({ quality: 72 })
+          .toBuffer();
+        await uploadImage(event.bucket_name, `vis_${objectId}`, visBuffer, 'image/jpeg');
+      } catch (visErr) {
+        console.warn(`[upload] Visitor version generation failed for ${objectId}:`, visErr.message);
+        // Non-fatal: old photo fallback in the URL endpoint will serve master instead
+      }
 
       // Thumbnail Generation (Upload-Time)
       try {

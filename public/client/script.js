@@ -10,6 +10,9 @@ let cliAlbumSet = new Set();
 let cliAlbumPhotos = [];
 // Download permission — read from event data on each event open
 let cliAllowDownload = true;
+// Paid download state
+let paidPhotoSet = new Set(); // photo IDs the client has already paid for
+
 
 // ── Notification state — must be declared before boot() to avoid TDZ error ──
 let cliNotifPollInterval = null;
@@ -157,8 +160,15 @@ async function openEvent(eventId){
 
     // Store download permission for this event
     cliAllowDownload = currentEvent.allow_client_download !== false;
+    // If paid downloads are enabled, load which photos are already purchased
+    if (currentEvent.allow_paid_download) {
+      loadPaidPurchases(); // non-blocking
+    } else {
+      paidPhotoSet.clear();
+    }
     // Apply permission immediately to visible download buttons
     _applyDownloadPermissionUI();
+
 
     document.getElementById('detail-name').textContent=currentEvent.name;
     document.getElementById('detail-bucket').textContent=currentEvent.bucket_name;
@@ -330,18 +340,19 @@ function _applyLbFavBtn(isFav){
 function renderLibrary(photos){
   const lib=document.getElementById('photo-library');
   if(!photos.length){ lib.innerHTML='<div class="empty"><div class="empty-icon">📷</div><div class="empty-title">No photos yet</div></div>'; return; }
-  // Capture array ref for closure
   const arr = photos;
+  const isPaidMode = currentEvent?.allow_paid_download === true;
   lib.innerHTML=`<div class="photo-grid">${arr.map((p,i)=>`
     <div class="photo-thumb" onclick="openLb('${p.thumbUrl.replace(/'/g,"\\'")}',null,'${p.id}',cliOpenArr,${i})">
       <img src="${p.thumbUrl}" loading="lazy" onerror="this.parentElement.style.display='none'">
       <button class="fav-btn ${favSet.has(p.id)?'active':''}" data-fav-id="${p.id}" onclick="toggleFav('${p.id}',event)">${favSet.has(p.id)?'♥':'♡'}</button>
       ${cliFeatureAlbum?`<button class="fav-btn ${cliAlbumSet.has(p.id)?'active':''}" data-album-id="${p.id}" onclick="event.stopPropagation();toggleCliAlbum('${p.id}')" style="right:36px;background:rgba(217,119,6,0.85)" title="${cliAlbumSet.has(p.id)?'Remove from album':'Add to album'}">${cliAlbumSet.has(p.id)?'📚':'📖'}</button>`:''}
+      ${isPaidMode && paidPhotoSet.has(p.id) ? '<span class="paid-badge">₹ Paid</span>' : ''}
     </div>
   `).join('')}</div>`;
-  // Expose array globally so inline onclick can reference it
   window.cliOpenArr = arr;
 }
+
 
 async function renderFavorites(){
   const lib=document.getElementById('fav-library');
@@ -356,6 +367,7 @@ async function renderFavorites(){
   }
 
   countEl.textContent=`${favSet.size} favorite${favSet.size!==1?'s':''}`;
+  // Show Download All only in free mode (paid = per-photo basis via lightbox)
   dlBtn.style.display = cliAllowDownload ? 'inline-flex' : 'none';
 
 
@@ -371,7 +383,14 @@ async function renderFavorites(){
 }
 
 async function downloadAllFavs(){
-  if (!cliAllowDownload) { showDownloadBlockedModal(); return; }
+  if (!cliAllowDownload) {
+    if (currentEvent?.allow_paid_download) {
+      showBanner('In paid mode, open each photo and tap Buy & Download', 'ok');
+    } else {
+      showDownloadBlockedModal();
+    }
+    return;
+  }
   const favPhotos=allPhotos.filter(p=>favSet.has(p.id));
   for(let i=0;i<favPhotos.length;i++){
     // Fetch on-demand download URL for each photo
@@ -412,34 +431,64 @@ function closeDownloadBlockedModal() {
 }
 
 /**
+ * Returns true if the download button should be visible.
+ * True when: free client download is enabled OR paid mode is active (client can buy).
+ */
+function _canShowDownload() {
+  if (!currentEvent) return false;
+  return cliAllowDownload || currentEvent.allow_paid_download === true;
+}
+
+/**
  * Applies the download permission flag to the UI:
- * hides/shows the global download buttons based on cliAllowDownload.
+ * hides/shows the global download buttons based on download mode.
  */
 function _applyDownloadPermissionUI() {
+  const show = _canShowDownload();
   const dlAllFavsBtn = document.getElementById('dl-all-favs');
   const dlAlbumBtn = document.getElementById('dl-cli-album');
   const lbDlBtn = document.getElementById('lb-download-btn');
+  // Update button label for paid mode
+  if (lbDlBtn) {
+    lbDlBtn.style.display = show ? 'inline-flex' : 'none';
+    lbDlBtn.textContent = currentEvent?.allow_paid_download ? '💳 Buy / Download' : '⬇ Download';
+  }
+  // Bulk download buttons only shown in free mode (paid = per-photo only)
   if (dlAllFavsBtn) dlAllFavsBtn.style.display = cliAllowDownload ? 'inline-flex' : 'none';
   if (dlAlbumBtn) dlAlbumBtn.style.display = cliAllowDownload ? 'inline-flex' : 'none';
-  if (lbDlBtn) lbDlBtn.style.display = cliAllowDownload ? 'inline-flex' : 'none';
 }
 
 /**
  * Fetches on-demand download URL for a single photo (attachment disposition).
- * Used for explicit downloads from favorites tab etc.
  */
 async function _getDownloadUrl(photoId) {
   if (!currentEvent) return null;
   try {
-    const r = await apiFetch(`/events/${currentEvent.id}/photos/${photoId}/url`);
-    if (!r.ok) return null;
+    const r = await apiFetch(`/events/${currentEvent.id}/photos/${photoId}/url?mode=download`);
+    if (!r.ok) {
+      const d = await r.json().catch(()=>({}));
+      if (d.error === 'PURCHASE_REQUIRED') return 'PURCHASE_REQUIRED';
+      return null;
+    }
     const d = await r.json();
-    // Re-request with attachment disposition isn't needed — presigned URLs
-    // from the on-demand endpoint use 'inline'. For explicit user download
-    // the browser will use the filename from the <a download> attribute.
     return d.fullUrl;
   } catch { return null; }
 }
+
+/**
+ * Loads which photos this client has already paid for.
+ * Populates paidPhotoSet — used to show ₹ Paid badge and gate downloads.
+ */
+async function loadPaidPurchases() {
+  if (!currentEvent) return;
+  try {
+    const r = await apiFetch(`/payments/my-purchases?eventId=${currentEvent.id}`);
+    if (!r.ok) return;
+    const { paidPhotoIds } = await r.json();
+    paidPhotoSet = new Set(paidPhotoIds);
+  } catch {}
+}
+
 
 
 // ── Lightbox ──
@@ -457,9 +506,18 @@ function openLb(thumbUrl, fullUrl, photoId, photosArr, index){
   lbIndex  = (index !== undefined) ? index : -1;
   currentLbPhotoId = photoId;
 
-  // Download button visibility
+  // Download button visibility — show if free download OR paid mode active
   const dlBtn = document.getElementById('lb-download-btn');
-  if (dlBtn) dlBtn.style.display = cliAllowDownload ? 'inline-flex' : 'none';
+  if (dlBtn) {
+    const show = _canShowDownload();
+    dlBtn.style.display = show ? 'inline-flex' : 'none';
+    // Update label per-photo: show paid state if this photo is already purchased
+    if (currentEvent?.allow_paid_download) {
+      dlBtn.textContent = paidPhotoSet.has(photoId) ? '⬇ Download' : '💳 Buy & Download';
+    } else {
+      dlBtn.textContent = '⬇ Download';
+    }
+  }
 
   document.getElementById('lb').classList.add('open');
   document.getElementById('lb-fav-btn').style.display = 'inline-flex';
@@ -559,9 +617,23 @@ function lbNavigate(delta){
   currentLbUrl = p._cachedFullUrl || null; // may be null — will be loaded async
   updateLbFavBtn();
   updateLbNav();
+  updateLbDownloadBtn(); // update Buy/Download label per-photo
   // Show thumb instantly; full image loads async
   _lbShowPhoto(p.id, p.thumbUrl);
 }
+
+/** Updates the lightbox download button label based on current photo's paid status. */
+function updateLbDownloadBtn() {
+  const dlBtn = document.getElementById('lb-download-btn');
+  if (!dlBtn || !currentEvent) return;
+  dlBtn.style.display = _canShowDownload() ? 'inline-flex' : 'none';
+  if (currentEvent.allow_paid_download) {
+    dlBtn.textContent = paidPhotoSet.has(currentLbPhotoId) ? '⬇ Download' : '💳 Buy & Download';
+  } else {
+    dlBtn.textContent = '⬇ Download';
+  }
+}
+
 
 
 function updateLbNav(){
@@ -613,14 +685,246 @@ async function downloadUrl(url, filename){
  * Checks permission, fetches an on-demand download URL, then saves the file.
  */
 async function downloadCurrentPhoto() {
-  if (!cliAllowDownload) { showDownloadBlockedModal(); return; }
   if (!currentLbPhotoId || !currentEvent) return;
+
+  // ── Paid mode: check purchase status first ────────────────────────
+  if (currentEvent.allow_paid_download) {
+    if (paidPhotoSet.has(currentLbPhotoId)) {
+      // Already purchased — fetch download URL
+      try {
+        const url = await _getDownloadUrl(currentLbPhotoId);
+        if (!url || url === 'PURCHASE_REQUIRED') { showBanner('Download failed — please try again', 'err'); return; }
+        await downloadUrl(url, 'photo.jpg');
+      } catch { showBanner('Download failed', 'err'); }
+    } else {
+      // Not purchased — show buy modal for this single photo
+      openBuyNowModal([currentLbPhotoId]);
+    }
+    return;
+  }
+
+  // ── Free mode ────────────────────────────────────────────────────
+  if (!cliAllowDownload) { showDownloadBlockedModal(); return; }
   try {
     const url = await _getDownloadUrl(currentLbPhotoId);
     if (!url) { showBanner('Failed to get download link', 'err'); return; }
     await downloadUrl(url, 'photo.jpg');
   } catch { showBanner('Download failed', 'err'); }
 }
+
+/**
+ * Opens a simple "Buy this photo" modal for single-photo quick purchase.
+ */
+function openBuyNowModal(photoIds) {
+  if (!currentEvent || !currentEvent.allow_paid_download) return;
+  const pricePerPhoto = parseFloat(currentEvent.price_per_photo) || 0;
+  const total = pricePerPhoto * photoIds.length;
+  const modal = document.getElementById('buy-now-modal');
+  if (!modal) return;
+  document.getElementById('buy-modal-count').textContent = photoIds.length;
+  document.getElementById('buy-modal-price').textContent = `₹${pricePerPhoto.toFixed(2)}`;
+  document.getElementById('buy-modal-total').textContent = `₹${total.toFixed(2)}`;
+  modal.dataset.photoIds = JSON.stringify(photoIds);
+  modal.classList.add('open');
+}
+
+function closeBuyNowModal() {
+  const modal = document.getElementById('buy-now-modal');
+  if (modal) modal.classList.remove('open');
+}
+
+/**
+ * Loads the Razorpay checkout.js script dynamically.
+ * Returns a promise that resolves when loaded, rejects if blocked/failed.
+ */
+function _loadRazorpayScript() {
+  return new Promise((resolve, reject) => {
+    // Already loaded
+    if (typeof Razorpay !== 'undefined') { resolve(); return; }
+    // Check if script tag already exists (may be loading)
+    const existing = document.querySelector('script[src*="checkout.razorpay"]');
+    if (existing) {
+      // Wait for it to finish
+      existing.addEventListener('load', resolve);
+      existing.addEventListener('error', reject);
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error('BLOCKED'));
+    document.head.appendChild(script);
+  });
+}
+
+/**
+ * Shows a modal explaining that an ad blocker is preventing payment.
+ */
+function _showBlockedModal() {
+  // Remove any existing one first
+  document.getElementById('rzp-blocked-modal')?.remove();
+  const div = document.createElement('div');
+  div.id = 'rzp-blocked-modal';
+  div.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:9999;display:flex;align-items:center;justify-content:center;padding:1rem';
+  div.innerHTML = `
+    <div style="background:var(--surface,#fff);border-radius:20px;padding:2rem;max-width:360px;width:100%;text-align:center;box-shadow:0 20px 60px rgba(0,0,0,.4)">
+      <div style="font-size:44px;margin-bottom:1rem">🛡️</div>
+      <div style="font-size:17px;font-weight:700;margin-bottom:.5rem;color:var(--text,#111)">Ad Blocker Detected</div>
+      <div style="font-size:13px;color:var(--muted,#666);line-height:1.6;margin-bottom:1.5rem">
+        Your browser's ad blocker is preventing the payment window from opening.<br><br>
+        Please <strong>disable your ad blocker</strong> (or whitelist this site) and try again.
+      </div>
+      <button onclick="document.getElementById('rzp-blocked-modal').remove()"
+        style="height:40px;padding:0 24px;border-radius:10px;border:none;background:#4CAFE3;color:#fff;font-size:14px;font-weight:600;cursor:pointer">
+        Got it
+      </button>
+    </div>`;
+  document.body.appendChild(div);
+}
+
+/**
+ * Initiates Razorpay checkout for the given photo IDs.
+ * Called from the Buy Now modal confirm button.
+ */
+async function initiateRazorpayCheckout(photoIdsOverride) {
+  if (!currentEvent) return;
+  const modal = document.getElementById('buy-now-modal');
+  const photoIds = photoIdsOverride || JSON.parse(modal?.dataset.photoIds || '[]');
+  if (!photoIds.length) return;
+
+  const confirmBtn = document.getElementById('buy-modal-confirm');
+  if (confirmBtn) { confirmBtn.disabled = true; confirmBtn.textContent = 'Creating order…'; }
+
+  try {
+    // Step 1: Ensure Razorpay SDK is loaded
+    try {
+      await _loadRazorpayScript();
+    } catch(e) {
+      closeBuyNowModal();
+      _showBlockedModal();
+      return;
+    }
+
+    // Step 2: Create order on backend
+    const r = await apiFetch('/payments/create-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ eventId: currentEvent.id, photoIds }),
+    });
+    const orderData = await r.json();
+    if (!r.ok) {
+      showBanner(orderData.error || 'Failed to create order', 'err');
+      return;
+    }
+
+    // Mark already-paid ones
+    if (orderData.alreadyPaidIds?.length) {
+      orderData.alreadyPaidIds.forEach(id => paidPhotoSet.add(id));
+    }
+    if (!orderData.chargeableIds?.length) {
+      showBanner('All selected photos already purchased ✓', 'ok');
+      closeBuyNowModal();
+      updateLbDownloadBtn();
+      return;
+    }
+
+    closeBuyNowModal();
+
+    // Step 3: Launch Razorpay checkout
+    const options = {
+      key:         orderData.keyId,
+      amount:      orderData.amount,
+      currency:    orderData.currency,
+      name:        'EventSnapAI',
+      description: `${orderData.photoCount} photo${orderData.photoCount!==1?'s':''} — ${orderData.eventName}`,
+      order_id:    orderData.razorpayOrderId,
+      prefill: {
+        name:  orderData.clientName,
+        email: orderData.clientEmail,
+      },
+      theme: { color: '#4CAFE3' },
+      modal: {
+        backdropclose: false,
+        escape: false,
+        ondismiss: function() {
+          showBanner('Payment cancelled', 'ok');
+        },
+      },
+      handler: function(response) {
+        showBanner('Payment successful! Unlocking your photo…', 'ok');
+        pollForPaymentConfirmation(currentEvent.id, orderData.chargeableIds);
+      },
+    };
+
+    let rzp;
+    try {
+      rzp = new Razorpay(options);
+    } catch(e) {
+      _showBlockedModal();
+      return;
+    }
+
+    rzp.on('payment.failed', function(response) {
+      showBanner(`Payment failed: ${response.error.description}`, 'err');
+    });
+
+    rzp.open();
+
+  } catch(e) {
+    console.error('Checkout error:', e);
+    showBanner('Something went wrong — please try again', 'err');
+  } finally {
+    if (confirmBtn) { confirmBtn.disabled = false; confirmBtn.textContent = '💳 Pay Now'; }
+  }
+}
+
+
+
+
+
+
+/**
+ * Polls /payments/my-purchases every 2 seconds for up to 30 seconds
+ * to confirm the webhook has processed and update the paid photo set.
+ */
+async function pollForPaymentConfirmation(eventId, expectedPhotoIds) {
+  const expectedSet = new Set(expectedPhotoIds);
+  const maxAttempts = 15; // 15 × 2s = 30s
+  let attempts = 0;
+
+  const poll = async () => {
+    attempts++;
+    try {
+      const r = await apiFetch(`/payments/my-purchases?eventId=${eventId}`);
+      if (!r.ok) return;
+      const { paidPhotoIds } = await r.json();
+      const newSet = new Set(paidPhotoIds);
+
+      // Check if all expected photos are now paid
+      const allConfirmed = expectedPhotoIds.every(id => newSet.has(id));
+      if (allConfirmed) {
+        paidPhotoSet = newSet;
+        renderLibrary(allPhotos); // re-render with ₹ Paid badges
+        updateLbDownloadBtn();    // update lightbox button label immediately
+        showBanner(`✓ ${expectedPhotoIds.length} photo${expectedPhotoIds.length!==1?'s':''} unlocked — tap Download to save`, 'ok');
+        return; // stop polling
+
+      }
+    } catch {}
+
+    if (attempts < maxAttempts) {
+      setTimeout(poll, 2000);
+    } else {
+      // Timeout — reload purchases anyway
+      await loadPaidPurchases();
+      renderLibrary(allPhotos);
+      showBanner('Photos unlocked — you can now download them', 'ok');
+    }
+  };
+
+  setTimeout(poll, 2000); // first check after 2s
+}
+
 
 
 // ── QR Share (img-based, no CDN library — NEW: Stage 5.0) ──

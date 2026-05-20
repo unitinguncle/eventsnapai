@@ -102,6 +102,9 @@ ALTER TABLE events ADD COLUMN IF NOT EXISTS jpeg_quality           INTEGER DEFAU
 ALTER TABLE events ADD COLUMN IF NOT EXISTS is_collaborative        BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE events ADD COLUMN IF NOT EXISTS allow_client_download  BOOLEAN NOT NULL DEFAULT true;
 ALTER TABLE events ADD COLUMN IF NOT EXISTS allow_visitor_download BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS allow_paid_download    BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS price_per_photo        NUMERIC(10,2) DEFAULT NULL;
+
 
 -- ═══════════════════════════════════════════════════════════════════════════
 -- Indexed Photos
@@ -252,3 +255,56 @@ CREATE TABLE IF NOT EXISTS global_settings (
   key VARCHAR(50) PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- ═══════════════════════════════════════════════════════════════════════════
+-- Payment Orders (one row per Razorpay order / cart checkout)
+-- ═══════════════════════════════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS payment_orders (
+  id                    UUID          PRIMARY KEY DEFAULT gen_random_uuid(),
+  razorpay_order_id     TEXT          NOT NULL UNIQUE,
+  event_id              UUID          NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  client_id             UUID          NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  photo_ids             UUID[]        NOT NULL,
+  photo_count           INTEGER       NOT NULL,
+  price_per_photo       NUMERIC(10,2) NOT NULL,
+  total_amount          NUMERIC(10,2) NOT NULL,
+  currency              TEXT          NOT NULL DEFAULT 'INR',
+  status                TEXT          NOT NULL DEFAULT 'created'
+                        CHECK (status IN ('created','paid','failed')),
+  razorpay_payment_id   TEXT,
+  razorpay_signature    TEXT,
+  webhook_received_at   TIMESTAMPTZ,
+  settled_with_manager  BOOLEAN       NOT NULL DEFAULT false,
+  settlement_txn_id     TEXT,
+  settled_at            TIMESTAMPTZ,
+  settled_by            UUID          REFERENCES users(id),
+  created_at            TIMESTAMPTZ   NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_payment_orders_event   ON payment_orders(event_id);
+CREATE INDEX IF NOT EXISTS idx_payment_orders_client  ON payment_orders(client_id);
+CREATE INDEX IF NOT EXISTS idx_payment_orders_rzp     ON payment_orders(razorpay_order_id);
+CREATE INDEX IF NOT EXISTS idx_payment_orders_status  ON payment_orders(status);
+
+-- ═══════════════════════════════════════════════════════════════════════════
+-- Photo Purchases (one row per paid photo per client — source of truth)
+-- ═══════════════════════════════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS photo_purchases (
+  id                  UUID          PRIMARY KEY DEFAULT gen_random_uuid(),
+  event_id            UUID          NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  client_id           UUID          NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  photo_id            UUID          NOT NULL REFERENCES indexed_photos(id) ON DELETE CASCADE,
+  order_id            UUID          NOT NULL REFERENCES payment_orders(id),
+  razorpay_order_id   TEXT          NOT NULL,
+  razorpay_payment_id TEXT,
+  amount_paid         NUMERIC(10,2) NOT NULL,
+  status              TEXT          NOT NULL DEFAULT 'pending'
+                      CHECK (status IN ('pending','paid','failed')),
+  purchased_at        TIMESTAMPTZ,
+  created_at          TIMESTAMPTZ   NOT NULL DEFAULT now(),
+  UNIQUE(event_id, client_id, photo_id)
+);
+CREATE INDEX IF NOT EXISTS idx_photo_purchases_event   ON photo_purchases(event_id);
+CREATE INDEX IF NOT EXISTS idx_photo_purchases_client  ON photo_purchases(client_id);
+CREATE INDEX IF NOT EXISTS idx_photo_purchases_order   ON photo_purchases(razorpay_order_id);
+CREATE INDEX IF NOT EXISTS idx_photo_purchases_status  ON photo_purchases(status);
+

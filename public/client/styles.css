@@ -119,3 +119,24 @@ main{flex:1;max-width:960px;width:100%;margin:0 auto;padding:1.5rem 1.25rem 4rem
 .dlb-btn{height:40px;padding:0 24px;border-radius:var(--r);border:none;background:var(--accent);color:#fff;font-size:14px;font-weight:600;cursor:pointer;transition:opacity .15s}
 .dlb-btn:hover{opacity:.88}
 
+/* ── ₹ Paid Badge (on photo thumbnails) ─────────────────────────── */
+.paid-badge{position:absolute;top:5px;left:5px;background:linear-gradient(135deg,#16a34a,#15803d);color:#fff;font-size:10px;font-weight:700;padding:2px 7px;border-radius:20px;letter-spacing:.3px;pointer-events:none;z-index:3;box-shadow:0 1px 6px rgba(22,163,74,.4)}
+
+/* ── Buy Now Modal ────────────────────────────────────────────────── */
+.buy-modal{max-width:380px;padding:0;overflow:hidden;border-radius:20px}
+.buy-modal-header{background:linear-gradient(135deg,#1a1a2e 0%,#16213e 100%);padding:1.75rem 1.5rem 1.25rem;text-align:center}
+.buy-modal-icon{font-size:40px;display:block;margin-bottom:.5rem}
+.buy-modal-title{font-size:18px;font-weight:700;color:#fff;margin-bottom:.25rem}
+.buy-modal-sub{font-size:12px;color:rgba(255,255,255,.55)}
+.buy-modal-details{padding:1.25rem 1.5rem;display:flex;flex-direction:column;gap:.5rem}
+.buy-detail-row{display:flex;align-items:center;justify-content:space-between;font-size:14px;color:var(--muted);padding:.4rem 0;border-bottom:.5px solid var(--border)}
+.buy-detail-val{font-weight:600;color:var(--text)}
+.buy-total-row{border-bottom:none;margin-top:.25rem;padding-top:.75rem}
+.buy-total-val{font-size:20px;font-weight:800;color:#16a34a}
+.buy-modal-actions{display:flex;gap:8px;padding:0 1.5rem 1.25rem;justify-content:flex-end}
+.buy-pay-btn{background:linear-gradient(135deg,#4CAFE3,#2B8CC4);color:#fff;border-color:transparent;font-weight:700;min-width:120px}
+.buy-pay-btn:hover{opacity:.9}
+.buy-pay-btn:disabled{opacity:.55;cursor:not-allowed}
+.buy-modal-footer{font-size:11px;color:var(--hint);text-align:center;padding:.75rem 1.5rem 1.25rem;border-top:.5px solid var(--border)}
+
+

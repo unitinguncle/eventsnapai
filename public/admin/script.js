@@ -274,6 +274,11 @@ function renderEventsTable(){
           ${e.allow_visitor_download!==false?'✓ On':'✗ Off'}
         </button>
       </td>
+      <td style="text-align:center">
+        ${e.allow_paid_download
+          ? `<span class="dl-pill dl-pill-on" style="cursor:default">₹ On</span>`
+          : `<span class="dl-pill dl-pill-off" style="cursor:default">Off</span>`}
+      </td>
       <td style="text-align:right">
         <div class="user-actions" style="justify-content:flex-end">
           <button class="act-btn" onclick='selectEvent(${JSON.stringify(e).replace(/'/g,"&apos;")})'>Open</button>
@@ -283,6 +288,8 @@ function renderEventsTable(){
     </tr>
   `).join('');
 }
+
+
 
 /**
  * Toggles a download permission for an event from the admin list view.
@@ -313,7 +320,9 @@ async function toggleAdminEventDl(eventId, type, currentValue) {
     if (ev) {
       ev.allow_client_download  = data.allow_client_download;
       ev.allow_visitor_download = data.allow_visitor_download;
+      ev.allow_paid_download    = data.allow_paid_download;
     }
+
     // Re-apply filters and re-render the table
     applyFilters();
     showBanner(`${type === 'client' ? 'Client' : 'Visitor'} download ${newValue ? 'enabled' : 'disabled'} ✓`, 'ok');
@@ -1414,7 +1423,77 @@ switchSection = function(section) {
   if (section === 'contacts') loadContacts();
   if (section === 'feedback') loadFeedback();
   if (section === 'send-notification') loadSentNotifications();
+  // Payments section
+  const sp = document.getElementById('section-payments');
+  if (sp) sp.style.display = section === 'payments' ? 'block' : 'none';
+  document.getElementById('nav-payments')?.classList.toggle('active', section === 'payments');
+  if (section === 'payments') loadAdminPayments();
 };
+
+// ── Admin: Payments & Settlement Section ────────────────────────────────────
+
+async function loadAdminPayments() {
+  const container = document.getElementById('payments-content');
+  if (!container) return;
+  container.innerHTML = `<div class="skel-row skeleton" style="height:100px;margin-bottom:1rem"></div><div class="skel-row skeleton" style="height:300px"></div>`;
+  try {
+    const r = await api('/payments/admin/all?limit=200');
+    if (!r.ok) { container.innerHTML = '<div class="alert alert-err">Failed to load payments</div>'; return; }
+    const { summary, orders } = await r.json();
+    container.innerHTML = `
+      <div class="pay-summary-grid">
+        <div class="pay-stat green"><div class="pay-stat-label">Grand Total</div><div class="pay-stat-val">₹${summary.grandTotal.toFixed(2)}</div></div>
+        <div class="pay-stat blue"><div class="pay-stat-label">Orders</div><div class="pay-stat-val">${summary.orderCount}</div></div>
+        <div class="pay-stat purple"><div class="pay-stat-label">Photos Sold</div><div class="pay-stat-val">${summary.totalPhotos}</div></div>
+        <div class="pay-stat amber"><div class="pay-stat-label">Pending Payout</div><div class="pay-stat-val">₹${summary.pendingPayout.toFixed(2)}</div></div>
+      </div>
+      <div style="overflow-x:auto">
+        <table class="user-table" style="margin-top:1rem">
+          <thead><tr>
+            <th>Date</th><th>Event</th><th>Manager</th><th>Client</th>
+            <th>Photos</th><th>Amount</th><th>Status</th><th>Action</th>
+          </tr></thead>
+          <tbody>
+            ${orders.length === 0
+              ? '<tr><td colspan="8" style="text-align:center;padding:2rem;color:var(--hint)">No paid orders yet</td></tr>'
+              : orders.map(o => `
+              <tr>
+                <td style="font-size:12px;white-space:nowrap">${new Date(o.created_at).toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'})}</td>
+                <td><strong>${esc(o.event_name)}</strong></td>
+                <td><div style="font-size:13px">${esc(o.manager_name||'—')}</div><div style="font-size:11px;color:var(--hint)">${esc(o.manager_email||'')}</div></td>
+                <td style="font-size:13px">${esc(o.client_name||'—')}</td>
+                <td style="text-align:center">${o.photo_count}</td>
+                <td style="font-weight:700;color:var(--ok)">₹${parseFloat(o.total_amount).toFixed(2)}</td>
+                <td>${o.settled_with_manager
+                  ? `<span class="settle-badge settled">✓ Settled</span>`
+                  : `<span class="settle-badge unsettled">Pending</span>`}</td>
+                <td>${o.settled_with_manager
+                  ? `<span style="font-size:11px;color:var(--hint)">Ref: ${esc(o.settlement_txn_id||'')}</span>`
+                  : `<button class="btn btn-sm" onclick="settleOrder('${o.id}','${esc(o.manager_name||'')}','${o.total_amount}')">Settle</button>`}</td>
+              </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>`;
+  } catch(e) {
+    container.innerHTML = '<div class="alert alert-err">Network error loading payments</div>';
+  }
+}
+
+async function settleOrder(orderId, managerName, amount) {
+  const txnId = prompt(`Enter transaction / reference ID for settlement of ₹${parseFloat(amount).toFixed(2)} to ${managerName}:\n\n(This action is permanent and cannot be undone)`);
+  if (!txnId || !txnId.trim()) return;
+  try {
+    const r = await api(`/payments/admin/${orderId}/settle`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ settlementTxnId: txnId.trim() }),
+    });
+    const d = await r.json();
+    if (!r.ok) { showBanner(d.error || 'Settlement failed', 'err'); return; }
+    showBanner(`✓ Settled · Ref: ${txnId.trim()}`, 'ok');
+    loadAdminPayments();
+  } catch { showBanner('Network error during settlement', 'err'); }
+}
 
 async function loadPastCustomers() {
   const tbody = document.getElementById('users-tbody');

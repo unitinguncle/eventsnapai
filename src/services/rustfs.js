@@ -176,5 +176,24 @@ async function deleteObject(bucketName, objectId) {
   await s3.send(new DeleteObjectCommand({ Bucket: bucketName, Key: objectId }));
 }
 
-module.exports = { uploadImage, getPresignedUrl, getDownloadUrl, getPresignedUrls, ensureBucket, checkBucketExists, deleteBucket, deleteObject };
+/**
+ * Check if a specific object key exists in a bucket (lightweight HEAD request).
+ * Used to detect whether a vis_ visitor version was generated for older photos.
+ * Returns true if exists, false if 404, throws on other errors.
+ */
+async function checkObjectExists(bucketName, objectId) {
+  const { HeadObjectCommand } = require('@aws-sdk/client-s3');
+  try {
+    await s3.send(new HeadObjectCommand({ Bucket: bucketName, Key: objectId }));
+    return true;
+  } catch (err) {
+    if (err.name === 'NotFound' || err.$metadata?.httpStatusCode === 404 ||
+        err.name === 'NoSuchKey') {
+      return false;
+    }
+    throw err;
+  }
+}
+
+module.exports = { uploadImage, getPresignedUrl, getDownloadUrl, getPresignedUrls, ensureBucket, checkBucketExists, checkObjectExists, deleteBucket, deleteObject };
 

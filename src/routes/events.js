@@ -64,7 +64,9 @@ router.get('/', requireAdmin, async (req, res) => {
       SELECT
         e.id, e.name, e.bucket_name, e.compreface_app_id, e.recognition_api_key,
         e.detection_api_key, e.owner_id, e.jpeg_quality, e.is_collaborative,
-        e.allow_client_download, e.allow_visitor_download, e.created_at,
+        e.allow_client_download, e.allow_visitor_download,
+        e.allow_paid_download, e.price_per_photo, e.created_at,
+
         u.display_name AS owner_name,
         u.username     AS owner_username,
         COALESCE(ic.photo_count, 0) AS photo_count
@@ -96,14 +98,16 @@ router.get('/my', requireUser, async (req, res) => {
       result = await db.query(
         `SELECT id, name, bucket_name, compreface_app_id, recognition_api_key,
                 detection_api_key, owner_id, jpeg_quality, is_collaborative,
-                allow_client_download, allow_visitor_download, created_at
+                allow_client_download, allow_visitor_download,
+                allow_paid_download, price_per_photo, created_at
          FROM events ORDER BY created_at DESC`
       );
     } else {
       result = await db.query(
         `SELECT e.id, e.name, e.bucket_name, e.compreface_app_id, e.recognition_api_key,
                 e.detection_api_key, e.owner_id, e.jpeg_quality, e.is_collaborative,
-                e.allow_client_download, e.allow_visitor_download, e.created_at
+                e.allow_client_download, e.allow_visitor_download,
+                e.allow_paid_download, e.price_per_photo, e.created_at
          FROM events e
          JOIN event_access ea ON ea.event_id = e.id
          WHERE ea.user_id = $1
@@ -325,61 +329,93 @@ router.get('/:eventId/token', validateUuid('eventId'), async (req, res) => {
 });
 
 /**
+/**
  * PATCH /events/:eventId/download-permissions
- * Manager enables or disables the download button for client and/or visitor logins.
- * Only managers with event access (or admin) can call this.
+ * Manager enables/disables download flags and paid-download settings.
+ * Enforces mutual exclusion: allowClientDownload and allowPaidDownload cannot both be true.
  *
- * Body: { allowClientDownload?: boolean, allowVisitorDownload?: boolean }
+ * Body: {
+ *   allowClientDownload?:  boolean,
+ *   allowVisitorDownload?: boolean,
+ *   allowPaidDownload?:    boolean,
+ *   pricePerPhoto?:        number (required when allowPaidDownload=true, min 1)
+ * }
  */
 router.patch('/:eventId/download-permissions', requireManager, validateUuid('eventId'), async (req, res) => {
   const { eventId } = req.params;
-  const { allowClientDownload, allowVisitorDownload } = req.body;
+  const { allowClientDownload, allowVisitorDownload, allowPaidDownload, pricePerPhoto } = req.body;
   const userId = req.user?.userId;
 
-  // At least one field must be provided
-  if (allowClientDownload === undefined && allowVisitorDownload === undefined) {
-    return res.status(400).json({ error: 'At least one of allowClientDownload or allowVisitorDownload is required' });
+  const allUndefined = [allowClientDownload, allowVisitorDownload, allowPaidDownload, pricePerPhoto]
+    .every(v => v === undefined);
+  if (allUndefined) {
+    return res.status(400).json({ error: 'At least one permission field is required' });
   }
-  if (allowClientDownload !== undefined && typeof allowClientDownload !== 'boolean') {
+  if (allowClientDownload  !== undefined && typeof allowClientDownload  !== 'boolean')
     return res.status(400).json({ error: 'allowClientDownload must be a boolean' });
-  }
-  if (allowVisitorDownload !== undefined && typeof allowVisitorDownload !== 'boolean') {
+  if (allowVisitorDownload !== undefined && typeof allowVisitorDownload !== 'boolean')
     return res.status(400).json({ error: 'allowVisitorDownload must be a boolean' });
+  if (allowPaidDownload    !== undefined && typeof allowPaidDownload    !== 'boolean')
+    return res.status(400).json({ error: 'allowPaidDownload must be a boolean' });
+
+  // Paid download requires a valid price
+  if (allowPaidDownload === true) {
+    const price = parseFloat(pricePerPhoto);
+    if (!pricePerPhoto || isNaN(price) || price < 1) {
+      return res.status(400).json({ error: 'pricePerPhoto must be a number ≥ 1 when allowPaidDownload is true' });
+    }
   }
 
   try {
-    // Managers must have event access; admins bypass this
     if (req.userRole !== 'admin') {
       const access = await db.query(
         'SELECT 1 FROM event_access WHERE user_id = $1 AND event_id = $2',
         [userId, eventId]
       );
-      if (!access.rows.length) {
-        return res.status(403).json({ error: 'No access to this event' });
-      }
+      if (!access.rows.length) return res.status(403).json({ error: 'No access to this event' });
     }
 
-    // Build dynamic SET clause based on which fields were provided
     const updates = [];
-    const values = [];
-    if (allowClientDownload !== undefined) {
-      values.push(allowClientDownload);
+    const values  = [];
+
+    // Mutual exclusion: turning ON one disables the other
+    let effectiveClientDownload  = allowClientDownload;
+    let effectivePaidDownload    = allowPaidDownload;
+
+    if (allowPaidDownload === true)   effectiveClientDownload = false;  // paid overrides free
+    if (allowClientDownload === true) effectivePaidDownload   = false;  // free overrides paid
+
+    if (effectiveClientDownload !== undefined) {
+      values.push(effectiveClientDownload);
       updates.push(`allow_client_download = $${values.length}`);
     }
     if (allowVisitorDownload !== undefined) {
       values.push(allowVisitorDownload);
       updates.push(`allow_visitor_download = $${values.length}`);
     }
-    values.push(eventId);
+    if (effectivePaidDownload !== undefined) {
+      values.push(effectivePaidDownload);
+      updates.push(`allow_paid_download = $${values.length}`);
+    }
+    if (pricePerPhoto !== undefined) {
+      const price = parseFloat(pricePerPhoto);
+      if (isNaN(price) || price < 1) return res.status(400).json({ error: 'pricePerPhoto must be ≥ 1' });
+      values.push(price);
+      updates.push(`price_per_photo = $${values.length}`);
+    }
+    // If paid turned off, clear the price
+    if (effectivePaidDownload === false && allowPaidDownload === false) {
+      updates.push(`price_per_photo = NULL`);
+    }
 
+    values.push(eventId);
     const result = await db.query(
-      `UPDATE events SET ${updates.join(', ')} WHERE id = $${values.length} RETURNING allow_client_download, allow_visitor_download`,
+      `UPDATE events SET ${updates.join(', ')}
+       WHERE id = $${values.length}
+       RETURNING allow_client_download, allow_visitor_download, allow_paid_download, price_per_photo`,
       values
     );
-
-    if (!result.rows.length) {
-      return res.status(404).json({ error: 'Event not found' });
-    }
+    if (!result.rows.length) return res.status(404).json({ error: 'Event not found' });
 
     res.json({ success: true, ...result.rows[0] });
   } catch (err) {
@@ -387,6 +423,8 @@ router.patch('/:eventId/download-permissions', requireManager, validateUuid('eve
     res.status(500).json({ error: 'Failed to update download permissions' });
   }
 });
+
+
 
 /**
  * PATCH /events/:eventId/quality

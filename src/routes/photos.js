@@ -27,10 +27,12 @@ router.get('/:eventId/photos', requireUser, validateUuid('eventId'), async (req,
     }
     const eventResult = await db.query(
       `SELECT id, name, bucket_name, jpeg_quality, is_collaborative,
-              allow_client_download, allow_visitor_download
+              allow_client_download, allow_visitor_download,
+              allow_paid_download, price_per_photo
        FROM events WHERE id = $1`,
       [eventId]
     );
+
     if (eventResult.rows.length === 0) {
       return res.status(404).json({ error: 'Event not found' });
     }
@@ -195,53 +197,74 @@ router.get('/:eventId/photos/general', requireManager, validateUuid('eventId'), 
 
 /**
  * GET /events/:eventId/photos/:photoId/url
- * On-demand full-resolution presigned URL for a single photo.
- * Multi-auth: accepts visitor JWT, collab member JWT, user (client) JWT, manager JWT, admin key.
- * This is the performance key — the list endpoint only returns thumbs; the lightbox
- * calls this endpoint when it actually needs to display the full image.
+ * On-demand presigned URL for a single photo. Role-aware delivery:
+ *   - Admin / Manager / Collab member  → master
+ *   - Client (view)                    → master (free, gated only on download)
+ *   - Client (download, paid mode)     → master if photo_purchases has status=paid
+ *   - Anonymous visitor                → vis_ (1300px), fallback to master if not found
+ * Optional query param: ?mode=download  (triggers payment gate for clients)
  */
 router.get('/:eventId/photos/:photoId/url', validateUuid('eventId', 'photoId'), async (req, res) => {
   const { eventId, photoId } = req.params;
+  const mode = req.query.mode || 'view'; // 'view' | 'download'
 
-  // Multi-auth: resolve who is calling
   const jwt = require('jsonwebtoken');
   const authHeader = req.headers['authorization'];
+  const adminKey   = req.headers['x-admin-key'];
 
-  // Allow admin key
-  const adminKey = req.headers['x-admin-key'];
   if (!adminKey && (!authHeader || !authHeader.startsWith('Bearer '))) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
 
-  let isAuthorized = false;
+  let callerRole = null; // 'admin'|'manager'|'collab'|'client'|'visitor'
+  let callerId   = null;
 
   if (adminKey && adminKey === process.env.ADMIN_API_KEY) {
-    isAuthorized = true;
+    callerRole = 'admin';
   } else {
     let payload;
     try { payload = jwt.verify(authHeader.slice(7), process.env.JWT_SECRET); }
     catch { return res.status(401).json({ error: 'Unauthorized — invalid or expired token' }); }
 
-    if (payload.role === 'admin' || payload.role === 'manager') {
-      isAuthorized = true;
+    callerId = payload.userId;
+
+    if (payload.role === 'admin') {
+      callerRole = 'admin';
+    } else if (payload.role === 'manager') {
+      callerRole = 'manager';
     } else if (payload.role === 'visitor' && payload.eventId === eventId) {
-      // Anonymous visitor with token scoped to this event
-      isAuthorized = true;
+      callerRole = 'visitor';
     } else if (payload.role === 'user') {
-      // Client or collab member — verify event access
+      // Distinguish collab member from regular client
       const access = await db.query(
-        'SELECT 1 FROM event_access WHERE user_id = $1 AND event_id = $2',
+        `SELECT ea.id FROM event_access ea
+         JOIN events e ON e.id = ea.event_id
+         WHERE ea.user_id = $1 AND ea.event_id = $2`,
         [payload.userId, eventId]
       ).catch(() => ({ rows: [] }));
-      isAuthorized = access.rows.length > 0;
+      if (!access.rows.length) return res.status(403).json({ error: 'Forbidden' });
+
+      // Check if this is a collaborative event — collab members get master
+      const evCheck = await db.query(
+        'SELECT is_collaborative, allow_paid_download FROM events WHERE id = $1',
+        [eventId]
+      ).catch(() => ({ rows: [] }));
+      const evRow = evCheck.rows[0];
+
+      if (evRow && evRow.is_collaborative && payload.eventId === eventId) {
+        callerRole = 'collab'; // photographer peer — always gets master
+      } else {
+        callerRole = 'client';
+      }
+    } else {
+      return res.status(403).json({ error: 'Forbidden' });
     }
   }
 
-  if (!isAuthorized) return res.status(403).json({ error: 'Forbidden' });
-
   try {
     const photoResult = await db.query(
-      `SELECT ip.rustfs_object_id, e.bucket_name
+      `SELECT ip.rustfs_object_id, e.bucket_name,
+              e.allow_paid_download, e.allow_client_download
        FROM indexed_photos ip
        JOIN events e ON e.id = ip.event_id
        WHERE ip.id = $1 AND ip.event_id = $2`,
@@ -249,10 +272,36 @@ router.get('/:eventId/photos/:photoId/url', validateUuid('eventId', 'photoId'), 
     );
     if (!photoResult.rows.length) return res.status(404).json({ error: 'Photo not found' });
 
-    const { rustfs_object_id, bucket_name } = photoResult.rows[0];
-    // Full-resolution URL uses 'inline' disposition so browsers can display it in-page
-    const fullUrl  = await getPresignedUrl(bucket_name, rustfs_object_id, 'inline');
-    // Also return thumb for fallback placeholder
+    const { rustfs_object_id, bucket_name, allow_paid_download, allow_client_download } = photoResult.rows[0];
+
+    // ── Payment gate: client requesting a download in paid mode ──────────────
+    if (callerRole === 'client' && mode === 'download' && allow_paid_download) {
+      const purchase = await db.query(
+        `SELECT id FROM photo_purchases
+         WHERE event_id = $1 AND client_id = $2 AND photo_id = $3 AND status = 'paid'`,
+        [eventId, callerId, photoId]
+      );
+      if (!purchase.rows.length) {
+        return res.status(403).json({ error: 'PURCHASE_REQUIRED', message: 'Purchase this photo to download' });
+      }
+    }
+
+    // ── Determine which object to serve ──────────────────────────────────────
+    let objectKey;
+    if (callerRole === 'visitor') {
+      // Try vis_ first; fall back to master for old photos that predate the 3-tier system
+      const visKey = `vis_${rustfs_object_id}`;
+      const { checkObjectExists } = require('../services/rustfs');
+      const visExists = await checkObjectExists(bucket_name, visKey);
+      objectKey = visExists ? visKey : rustfs_object_id;
+    } else {
+      // Admin, manager, collab, client — always master
+      objectKey = rustfs_object_id;
+    }
+
+    // Disposition: 'attachment' for downloads, 'inline' for lightbox viewing
+    const disposition = mode === 'download' ? 'attachment' : 'inline';
+    const fullUrl  = await getPresignedUrl(bucket_name, objectKey, disposition);
     const thumbUrl = await getPresignedUrl(bucket_name, `thumb_${rustfs_object_id}`, 'inline');
 
     res.json({ fullUrl, thumbUrl });
@@ -261,6 +310,8 @@ router.get('/:eventId/photos/:photoId/url', validateUuid('eventId', 'photoId'), 
     res.status(500).json({ error: 'Failed to generate photo URL' });
   }
 });
+
+
 
 /**
  * PATCH /events/:eventId/photos/:photoId/general-visibility

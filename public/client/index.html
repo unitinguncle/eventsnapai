@@ -206,7 +206,38 @@
   <button class="btn btn-primary" onclick="logout()">Return to Login</button>
 </div>
 
+<!-- Buy Now Modal -->
+<div class="modal-bd" id="buy-now-modal">
+  <div class="modal buy-modal">
+    <div class="buy-modal-header">
+      <span class="buy-modal-icon">📸</span>
+      <div class="buy-modal-title">Purchase Photo</div>
+      <div class="buy-modal-sub">Download high-quality photo for your memories</div>
+    </div>
+    <div class="buy-modal-details">
+      <div class="buy-detail-row">
+        <span>Photos selected</span>
+        <span id="buy-modal-count" class="buy-detail-val">1</span>
+      </div>
+      <div class="buy-detail-row">
+        <span>Price per photo</span>
+        <span id="buy-modal-price" class="buy-detail-val">₹0</span>
+      </div>
+      <div class="buy-detail-row buy-total-row">
+        <span>Total</span>
+        <span id="buy-modal-total" class="buy-total-val">₹0</span>
+      </div>
+    </div>
+    <div class="buy-modal-actions">
+      <button class="btn" onclick="closeBuyNowModal()">Cancel</button>
+      <button id="buy-modal-confirm" class="btn buy-pay-btn" onclick="initiateRazorpayCheckout()">💳 Pay Now</button>
+    </div>
+    <div class="buy-modal-footer">Secure payment via Razorpay · Full-resolution download</div>
+  </div>
+</div>
+
 <script src="script.js"></script>
+
 <div id="cli-notif-panel" style="
   display:none; position:fixed; top:0; right:0; width:360px; height:100vh;
   background:var(--surface,#1e1e2e); border-left:1px solid var(--border);

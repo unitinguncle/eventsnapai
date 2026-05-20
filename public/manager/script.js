@@ -312,10 +312,10 @@ async function openEvent(eventId){
  * Placed right above the tabs — injected into a dedicated anchor div.
  */
 function renderDownloadPermissionsPanel() {
+
   if (!currentEvent) return;
   let panel = document.getElementById('mgr-dl-perm-panel');
   if (!panel) {
-    // Insert just before the tabs div
     const tabs = document.querySelector('#event-detail .tabs');
     if (!tabs) return;
     panel = document.createElement('div');
@@ -325,6 +325,8 @@ function renderDownloadPermissionsPanel() {
 
   const clientOn  = currentEvent.allow_client_download  !== false;
   const visitorOn = currentEvent.allow_visitor_download !== false;
+  const paidOn    = currentEvent.allow_paid_download    === true;
+  const price     = currentEvent.price_per_photo || '';
 
   panel.innerHTML = `
     <div class="dl-perm-panel">
@@ -336,10 +338,10 @@ function renderDownloadPermissionsPanel() {
         <div class="dl-perm-row">
           <div class="dl-perm-info">
             <span class="dl-perm-label">👤 Client Downloads</span>
-            <span class="dl-perm-desc">Allow clients to download photos</span>
+            <span class="dl-perm-desc">Free download for clients (disables paid mode)</span>
           </div>
-          <button id="mgr-toggle-client" class="dl-toggle ${clientOn?'on':''}"
-            onclick="toggleDownloadPermission('client')" title="${clientOn?'Click to disable':'Click to enable'}">
+          <button id="mgr-toggle-client" class="dl-toggle ${clientOn?'on':''}" ${paidOn?'disabled title="Disable paid downloads first"':''}
+            onclick="toggleDownloadPermission('client')">
             <span class="dl-toggle-knob"></span>
           </button>
           <span class="dl-perm-status ${clientOn?'status-on':'status-off'}">${clientOn?'Enabled':'Disabled'}</span>
@@ -348,52 +350,99 @@ function renderDownloadPermissionsPanel() {
         <div class="dl-perm-row">
           <div class="dl-perm-info">
             <span class="dl-perm-label">🔍 Visitor Downloads</span>
-            <span class="dl-perm-desc">Allow visitors & collab members to download</span>
+            <span class="dl-perm-desc">Allow visitors &amp; collab members to download (1300px)</span>
           </div>
-          <button id="mgr-toggle-visitor" class="dl-toggle ${visitorOn?'on':''}"
-            onclick="toggleDownloadPermission('visitor')" title="${visitorOn?'Click to disable':'Click to enable'}">
+          <button id="mgr-toggle-visitor" class="dl-toggle ${visitorOn?'on':''}" 
+            onclick="toggleDownloadPermission('visitor')">
             <span class="dl-toggle-knob"></span>
           </button>
           <span class="dl-perm-status ${visitorOn?'status-on':'status-off'}">${visitorOn?'Enabled':'Disabled'}</span>
         </div>
+        <div class="dl-perm-divider"></div>
+        <div class="dl-perm-row">
+          <div class="dl-perm-info">
+            <span class="dl-perm-label">💳 Paid Photo Downloads</span>
+            <span class="dl-perm-desc">Clients pay per photo to download (disables free mode)</span>
+          </div>
+          <button id="mgr-toggle-paid" class="dl-toggle ${paidOn?'on':''}" ${clientOn?'disabled title="Disable free client downloads first"':''}
+            onclick="toggleDownloadPermission('paid')">
+            <span class="dl-toggle-knob"></span>
+          </button>
+          <span class="dl-perm-status ${paidOn?'status-on':'status-off'}">${paidOn?'Active':'Off'}</span>
+        </div>
+        ${paidOn ? `
+        <div class="dl-price-row" id="mgr-price-row">
+          <span class="dl-price-label">₹ Price per photo</span>
+          <div class="dl-price-input-wrap">
+            <span class="dl-price-rupee">₹</span>
+            <input id="mgr-price-input" type="number" min="1" step="1" value="${price}" placeholder="e.g. 250" class="dl-price-input">
+          </div>
+          <button class="dl-price-save" onclick="savePricePerPhoto()">Save Price</button>
+        </div>` : ''}
       </div>
     </div>
   `;
 }
 
 /**
- * Toggles a download permission (client or visitor) for the current event.
- * Calls PATCH /events/:id/download-permissions and re-renders the panel on success.
+ * Toggles a download permission (client, visitor, or paid) for the current event.
  */
 async function toggleDownloadPermission(type) {
   if (!currentEvent) return;
   const btn = document.getElementById(`mgr-toggle-${type}`);
   if (btn) { btn.disabled = true; btn.style.opacity = '0.6'; }
 
-  const field = type === 'client' ? 'allow_client_download' : 'allow_visitor_download';
-  const newValue = !(currentEvent[field] !== false); // flip
+  const fieldMap = {
+    client:  'allow_client_download',
+    visitor: 'allow_visitor_download',
+    paid:    'allow_paid_download',
+  };
+  const field    = fieldMap[type];
+  const newValue = !(currentEvent[field] === true);
+
+  // If turning paid ON, require price to be set first
+  if (type === 'paid' && newValue === true) {
+    const existingPrice = parseFloat(currentEvent.price_per_photo);
+    if (!existingPrice || existingPrice < 1) {
+      // Prompt for price inline — show price row first by re-rendering with paid=true temporarily
+      currentEvent.allow_paid_download = true;
+      renderDownloadPermissionsPanel();
+      showBanner('Set a price per photo and click Save Price to enable paid downloads', 'info');
+      if (btn) { btn.disabled = false; btn.style.opacity = ''; }
+      return;
+    }
+  }
+
+  const payloadMap = {
+    client:  { allowClientDownload:  newValue },
+    visitor: { allowVisitorDownload: newValue },
+    paid:    { allowPaidDownload: newValue, ...(newValue && currentEvent.price_per_photo ? { pricePerPhoto: parseFloat(currentEvent.price_per_photo) } : {}) },
+  };
 
   try {
-    const payload = type === 'client'
-      ? { allowClientDownload: newValue }
-      : { allowVisitorDownload: newValue };
-
     const r = await apiFetch(`/events/${currentEvent.id}/download-permissions`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(payloadMap[type]),
     });
     if (!r.ok) {
       const d = await r.json().catch(() => ({}));
       showBanner(d.error || 'Failed to update permission', 'err');
+      // Revert optimistic render
+      currentEvent.allow_paid_download = !newValue;
+      renderDownloadPermissionsPanel();
       return;
     }
     const data = await r.json();
-    // Update local state
     currentEvent.allow_client_download  = data.allow_client_download;
     currentEvent.allow_visitor_download = data.allow_visitor_download;
+    currentEvent.allow_paid_download    = data.allow_paid_download;
+    currentEvent.price_per_photo        = data.price_per_photo;
     renderDownloadPermissionsPanel();
-    showBanner(`${type === 'client' ? 'Client' : 'Visitor'} download ${newValue ? 'enabled' : 'disabled'} ✓`, 'ok');
+    const labels = { client: 'Client', visitor: 'Visitor', paid: 'Paid photo' };
+    if (type === 'paid' && !newValue) showBanner('Paid downloads disabled', 'ok');
+    else if (type === 'client' && newValue) showBanner('Free client downloads enabled ✓ — paid mode disabled automatically', 'ok');
+    else showBanner(`${labels[type]} download ${newValue ? 'enabled' : 'disabled'} ✓`, 'ok');
   } catch(e) {
     showBanner('Network error updating permission', 'err');
   } finally {
@@ -401,6 +450,43 @@ async function toggleDownloadPermission(type) {
   }
 }
 
+/**
+ * Saves price per photo for the current event (called from price input Save button).
+ */
+async function savePricePerPhoto() {
+  if (!currentEvent) return;
+  const input = document.getElementById('mgr-price-input');
+  const price  = parseFloat(input?.value);
+  if (!price || price < 1) {
+    showBanner('Price must be ₹1 or more', 'err');
+    return;
+  }
+  const saveBtn = document.querySelector('.dl-price-save');
+  if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Saving…'; }
+  try {
+    const r = await apiFetch(`/events/${currentEvent.id}/download-permissions`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ allowPaidDownload: true, pricePerPhoto: price }),
+    });
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      showBanner(d.error || 'Failed to save price', 'err');
+      return;
+    }
+    const data = await r.json();
+    currentEvent.allow_client_download  = data.allow_client_download;
+    currentEvent.allow_visitor_download = data.allow_visitor_download;
+    currentEvent.allow_paid_download    = data.allow_paid_download;
+    currentEvent.price_per_photo        = data.price_per_photo;
+    renderDownloadPermissionsPanel();
+    showBanner(`Price set to ₹${price.toFixed(2)} per photo — paid downloads active ✓`, 'ok');
+  } catch(e) {
+    showBanner('Network error saving price', 'err');
+  } finally {
+    if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = 'Save Price'; }
+  }
+}
 
 
 function showAccessRevoked() {
@@ -484,17 +570,111 @@ async function refreshCompressionPanel(){
 
 function switchTab(tab){
   document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('active',t.dataset.tab===tab));
-  ['upload','library','general','favorites','album','clients','qr'].forEach(t=>{
+  ['upload','library','general','favorites','album','clients','qr','revenue'].forEach(t=>{
     const el=document.getElementById('tab-'+t);
     if(el) el.style.display=t===tab?'block':'none';
   });
-  if(tab==='upload'&&currentEvent) refreshCompressionPanel(); // re-check flags on every return to Upload
+  if(tab==='upload'&&currentEvent) refreshCompressionPanel();
   if(tab==='library'&&currentEvent) { refreshLibrary(); syncFavorites(); syncAlbum(); }
   if(tab==='general'&&currentEvent) loadGeneralPhotos();
-  if(tab==='album'&&currentEvent) refreshUserFlags().then(loadMgrAlbum); // refresh before album gate check
+  if(tab==='album'&&currentEvent) refreshUserFlags().then(loadMgrAlbum);
   if(tab==='clients'&&currentEvent) checkClient();
   if(tab==='favorites'&&currentEvent) { renderMgrFavorites(); syncFavorites(); }
   if(tab==='qr') renderBrandedQR();
+  if(tab==='revenue'&&currentEvent) renderRevenueTab();
+}
+
+
+
+// ── Revenue Tab ────────────────────────────────────────────────────────────────
+
+async function renderRevenueTab() {
+  if (!currentEvent) return;
+  const el = document.getElementById('revenue-content');
+  if (!el) return;
+
+  // If paid downloads not enabled, show helpful empty state
+  if (!currentEvent.allow_paid_download) {
+    el.innerHTML = `
+      <div class="rev-empty">
+        <div class="rev-empty-icon">💳</div>
+        <div class="rev-empty-title">Paid Downloads Not Enabled</div>
+        <div class="rev-empty-sub">Enable paid photo downloads in the permissions panel above to start collecting revenue from clients.</div>
+      </div>`;
+    return;
+  }
+
+  el.innerHTML = `<div class="skel-grid" style="height:200px"><div class="skel-card skeleton" style="height:100px"></div><div class="skel-card skeleton" style="height:100px"></div><div class="skel-card skeleton" style="height:100px"></div></div>`;
+
+  try {
+    const r = await apiFetch(`/payments/event-revenue/${currentEvent.id}`);
+    if (!r.ok) { el.innerHTML = '<div class="alert alert-err">Failed to load revenue data</div>'; return; }
+    const { summary, orders } = await r.json();
+
+    el.innerHTML = `
+      <div class="rev-dashboard">
+        <div class="rev-summary-grid">
+          <div class="rev-stat-card rev-stat-green">
+            <div class="rev-stat-icon">₹</div>
+            <div class="rev-stat-value">₹${summary.totalRevenue.toFixed(2)}</div>
+            <div class="rev-stat-label">Total Revenue</div>
+          </div>
+          <div class="rev-stat-card rev-stat-blue">
+            <div class="rev-stat-icon">🧾</div>
+            <div class="rev-stat-value">${summary.orderCount}</div>
+            <div class="rev-stat-label">Orders</div>
+          </div>
+          <div class="rev-stat-card rev-stat-purple">
+            <div class="rev-stat-icon">📸</div>
+            <div class="rev-stat-value">${summary.photosPurchased}</div>
+            <div class="rev-stat-label">Photos Sold</div>
+          </div>
+          <div class="rev-stat-card rev-stat-amber">
+            <div class="rev-stat-icon">💰</div>
+            <div class="rev-stat-value">₹${currentEvent.price_per_photo ? parseFloat(currentEvent.price_per_photo).toFixed(2) : '—'}</div>
+            <div class="rev-stat-label">Price / Photo</div>
+          </div>
+        </div>
+
+        ${orders.length === 0 ? `
+          <div class="rev-empty-orders">No paid orders yet for this event.</div>
+        ` : `
+          <div class="rev-orders-header">
+            <span>Order History</span>
+            <span style="font-size:12px;color:var(--muted)">${orders.length} order${orders.length!==1?'s':''}</span>
+          </div>
+          <div class="rev-orders-list">
+            ${orders.map(o => `
+              <div class="rev-order-card ${o.settled_with_manager ? 'rev-settled' : ''}">
+                <div class="rev-order-top">
+                  <div class="rev-order-client">
+                    <span class="rev-order-avatar">${(o.client_name||'?')[0].toUpperCase()}</span>
+                    <div>
+                      <div class="rev-order-name">${o.client_name || 'Unknown client'}</div>
+                      <div class="rev-order-meta">${new Date(o.created_at).toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'})} · ${o.photo_count} photo${o.photo_count!==1?'s':''}</div>
+                    </div>
+                  </div>
+                  <div class="rev-order-amount">₹${parseFloat(o.total_amount).toFixed(2)}</div>
+                </div>
+                <div class="rev-order-ids">
+                  <span class="rev-id-pill">Order: ${o.razorpay_order_id}</span>
+                  ${o.razorpay_payment_id ? `<span class="rev-id-pill">Pay: ${o.razorpay_payment_id}</span>` : ''}
+                </div>
+                <div class="rev-order-footer">
+                  ${o.settled_with_manager
+                    ? `<span class="rev-settled-badge">✓ Settled · Ref: ${o.settlement_txn_id}</span>`
+                    : `<span class="rev-unsettled-badge">⏳ Awaiting settlement</span>`
+                  }
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        `}
+      </div>
+    `;
+  } catch(e) {
+    el.innerHTML = '<div class="alert alert-err">Network error loading revenue</div>';
+  }
 }
 
 // ── General Photos (visitor General tab curation) ──
