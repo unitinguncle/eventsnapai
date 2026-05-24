@@ -12,6 +12,7 @@ node_modules
 
 # Backup snapshot directory — kept in repo for rollback reference, never shipped
 backup_snapshot
+mobile
 
 # Documentation — not needed at runtime
 *.md

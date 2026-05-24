@@ -1432,18 +1432,30 @@ switchSection = function(section) {
 
 // ── Admin: Payments & Settlement Section ────────────────────────────────────
 
-async function loadAdminPayments() {
+async function loadAdminPayments(statusFilter) {
   const container = document.getElementById('payments-content');
   if (!container) return;
   container.innerHTML = `<div class="skel-row skeleton" style="height:100px;margin-bottom:1rem"></div><div class="skel-row skeleton" style="height:300px"></div>`;
   try {
-    const r = await api('/payments/admin/all?limit=200');
+    const qs = statusFilter ? `?status=${statusFilter}` : '';
+    const r = await api(`/payments/admin/all?limit=200${qs ? '&status=' + statusFilter : ''}`);
     if (!r.ok) { container.innerHTML = '<div class="alert alert-err">Failed to load payments</div>'; return; }
     const { summary, orders } = await r.json();
-    container.innerHTML = `
+
+    const statusOptions = ['', 'paid', 'created', 'failed'];
+    const statusLabels  = { '': 'All Orders', paid: 'Paid', created: 'Pending', failed: 'Failed' };
+    const filterHtml = `
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:1rem;flex-wrap:wrap">
+        <span style="font-size:13px;color:var(--muted)">Filter:</span>
+        ${statusOptions.map(s => `
+          <button class="btn btn-sm ${(!statusFilter&&!s)||statusFilter===s?'btn-primary':''}" onclick="loadAdminPayments('${s}')">${statusLabels[s]}</button>
+        `).join('')}
+      </div>`;
+
+    container.innerHTML = filterHtml + `
       <div class="pay-summary-grid">
-        <div class="pay-stat green"><div class="pay-stat-label">Grand Total</div><div class="pay-stat-val">₹${summary.grandTotal.toFixed(2)}</div></div>
-        <div class="pay-stat blue"><div class="pay-stat-label">Orders</div><div class="pay-stat-val">${summary.orderCount}</div></div>
+        <div class="pay-stat green"><div class="pay-stat-label">Grand Total (paid)</div><div class="pay-stat-val">₹${summary.grandTotal.toFixed(2)}</div></div>
+        <div class="pay-stat blue"><div class="pay-stat-label">Paid Orders</div><div class="pay-stat-val">${summary.orderCount}</div></div>
         <div class="pay-stat purple"><div class="pay-stat-label">Photos Sold</div><div class="pay-stat-val">${summary.totalPhotos}</div></div>
         <div class="pay-stat amber"><div class="pay-stat-label">Pending Payout</div><div class="pay-stat-val">₹${summary.pendingPayout.toFixed(2)}</div></div>
       </div>
@@ -1451,26 +1463,36 @@ async function loadAdminPayments() {
         <table class="user-table" style="margin-top:1rem">
           <thead><tr>
             <th>Date</th><th>Event</th><th>Manager</th><th>Client</th>
-            <th>Photos</th><th>Amount</th><th>Status</th><th>Action</th>
+            <th>Photos</th><th>Amount</th><th>Status</th><th>Settlement</th>
           </tr></thead>
           <tbody>
             ${orders.length === 0
-              ? '<tr><td colspan="8" style="text-align:center;padding:2rem;color:var(--hint)">No paid orders yet</td></tr>'
-              : orders.map(o => `
-              <tr>
-                <td style="font-size:12px;white-space:nowrap">${new Date(o.created_at).toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'})}</td>
-                <td><strong>${esc(o.event_name)}</strong></td>
-                <td><div style="font-size:13px">${esc(o.manager_name||'—')}</div><div style="font-size:11px;color:var(--hint)">${esc(o.manager_email||'')}</div></td>
-                <td style="font-size:13px">${esc(o.client_name||'—')}</td>
-                <td style="text-align:center">${o.photo_count}</td>
-                <td style="font-weight:700;color:var(--ok)">₹${parseFloat(o.total_amount).toFixed(2)}</td>
-                <td>${o.settled_with_manager
-                  ? `<span class="settle-badge settled">✓ Settled</span>`
-                  : `<span class="settle-badge unsettled">Pending</span>`}</td>
-                <td>${o.settled_with_manager
-                  ? `<span style="font-size:11px;color:var(--hint)">Ref: ${esc(o.settlement_txn_id||'')}</span>`
-                  : `<button class="btn btn-sm" onclick="settleOrder('${o.id}','${esc(o.manager_name||'')}','${o.total_amount}')">Settle</button>`}</td>
-              </tr>`).join('')}
+              ? '<tr><td colspan="8" style="text-align:center;padding:2rem;color:var(--hint)">No orders found</td></tr>'
+              : orders.map(o => {
+                  const isPaid   = o.status === 'paid';
+                  const isPending = o.status === 'created';
+                  const statusCell = isPaid
+                    ? `<span class="settle-badge settled">🟢 Paid</span>`
+                    : isPending
+                      ? `<span class="settle-badge" style="background:rgba(245,158,11,.1);color:#d97706;border:1px solid rgba(245,158,11,.3)">⏳ Pending</span>`
+                      : `<span class="settle-badge" style="background:rgba(239,68,68,.1);color:#dc2626;border:1px solid rgba(239,68,68,.3)">🔴 ${o.status}</span>`;
+                  return `
+                  <tr>
+                    <td style="font-size:12px;white-space:nowrap">${new Date(o.created_at).toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'})}</td>
+                    <td><strong>${esc(o.event_name)}</strong></td>
+                    <td><div style="font-size:13px">${esc(o.manager_name||'—')}</div><div style="font-size:11px;color:var(--hint)">${esc(o.manager_email||'')}</div></td>
+                    <td style="font-size:13px">${esc(o.client_name||'—')}</td>
+                    <td style="text-align:center">${o.photo_count}</td>
+                    <td style="font-weight:700;color:${isPaid?'var(--ok)':'var(--muted)'}">${isPaid ? '₹'+parseFloat(o.total_amount).toFixed(2) : '—'}</td>
+                    <td>${statusCell}</td>
+                    <td>${isPaid
+                      ? (o.settled_with_manager
+                          ? `<span style="font-size:11px;color:var(--hint)">Ref: ${esc(o.settlement_txn_id||'')}</span>`
+                          : `<button class="btn btn-sm" onclick="settleOrder('${o.id}','${esc(o.manager_name||'')}','${o.total_amount}')">Settle</button>`)
+                      : '<span style="font-size:11px;color:var(--hint)">N/A</span>'}
+                    </td>
+                  </tr>`;
+              }).join('')}
           </tbody>
         </table>
       </div>`;

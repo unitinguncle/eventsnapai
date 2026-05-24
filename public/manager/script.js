@@ -9,6 +9,13 @@ let featureCollabEvents = false;
 // Album state
 let mgrAlbumSet = new Set();
 let mgrAlbumPhotos = [];
+// Library lazy-load flag — reset each time an event is opened
+let mgrPhotosLoaded = false;
+let mgrAllPhotos = [];
+// Background prefetch promise — photos start loading immediately when event opens
+let _mgrPhotosPrefetchPromise = null;
+// Paid photo tracking — which photos have been purchased by any client for this event
+let mgrPaidPhotoSet = new Set();
 
 // ── Notification state — must be declared before boot() to avoid TDZ error ──
 let mgrNotifPollInterval = null;
@@ -206,7 +213,7 @@ async function confirmDeleteEvent(){
 
 // ── Event Detail ──
 async function openEvent(eventId){
-  // Show skeleton immediately — never freeze the UI
+  // Show event detail shell immediately — never freeze the UI waiting for photos
   document.getElementById('event-detail').style.display='block';
   document.getElementById('events-list').style.display='none';
   document.querySelector('.section-header').style.display='none';
@@ -215,7 +222,15 @@ async function openEvent(eventId){
   document.getElementById('stat-total').textContent='—';
   document.getElementById('stat-indexed').textContent='—';
   document.getElementById('stat-general').textContent='—';
-  // Show skeleton in upload tab area while loading
+  // Reset lazy-load flag and prefetch promise every time a new event is opened
+  mgrPhotosLoaded = false;
+  mgrAllPhotos = [];
+  _mgrPhotosPrefetchPromise = null;
+  mgrPaidPhotoSet = new Set();
+  // Hide paid stat card until data is loaded
+  const paidCard = document.getElementById('stat-paid-card');
+  if (paidCard) paidCard.style.display = 'none';
+  // Show skeleton in upload tab area while loading event metadata
   document.getElementById('tab-upload').innerHTML=`<div class="skel-grid" style="margin-top:1rem">${Array(6).fill('<div class="skel-card skeleton" style="height:60px"></div>').join('')}</div>`;
   switchTab('upload');
 
@@ -223,23 +238,24 @@ async function openEvent(eventId){
     // Refresh feature flags from server (60s max delay per design)
     await refreshUserFlags();
 
-    const r=await apiFetch(`/events/${eventId}/photos`);
+    // ── Load event metadata ONLY (no photos) for instant open ──────────────
+    // Photos are fetched lazily when the user clicks "Show Library"
+    const r = await apiFetch(`/events/${eventId}`);
     if(!r.ok){
       const d=await r.json().catch(()=>({}));
       throw new Error(d.error||'Failed to load event');
     }
-    const data=await r.json();
-    currentEvent=data.event;
+    currentEvent = await r.json();
     document.getElementById('detail-name').textContent=currentEvent.name;
     document.getElementById('detail-bucket').textContent=currentEvent.bucket_name;
-    const photos=data.photos||[];
-    mgrAllPhotos=photos;
+    // Stats shown with a dash until library is loaded
+    document.getElementById('stat-total').textContent='—';
+    document.getElementById('stat-indexed').textContent='—';
+    document.getElementById('stat-general').textContent='—';
+
     await loadMgrFavorites();
-    const withFaces=photos.filter(p=>p.has_faces).length;
-    document.getElementById('stat-total').textContent=photos.length;
-    document.getElementById('stat-indexed').textContent=withFaces;
-    document.getElementById('stat-general').textContent=photos.length-withFaces;
-    // Restore upload tab with compression panel (always shown; grayed when non-premium)
+
+    // Restore upload tab with compression panel
     const qualityValue = currentEvent.jpeg_quality ?? 82;
     const isPremium = featureManualCompression;
     document.getElementById('tab-upload').innerHTML=`
@@ -293,10 +309,30 @@ async function openEvent(eventId){
 
     // Re-attach drag events
     attachUploadZone();
-    renderLibrary(photos);
-    // Render download permission toggles panel
+    // Library stays as placeholder until user clicks "Show Library"
+    _renderLibraryPlaceholder();
+    // ── Background prefetch: start loading photos immediately so the user
+    // doesn't have to wait when they click Show Library.
+    _mgrPhotosPrefetchPromise = apiFetch(`/events/${currentEvent.id}/photos`)
+      .then(r => r.ok ? r.json() : null)
+      .catch(() => null);
+    // Show Sold stat card whenever paid download is enabled (starts at 0, updates async)
+    if (currentEvent.allow_paid_download) {
+      const paidCard = document.getElementById('stat-paid-card');
+      const paidEl   = document.getElementById('stat-paid');
+      if (paidCard) { paidCard.style.display = ''; if (paidEl) paidEl.textContent = '0'; }
+      apiFetch(`/payments/event-paid-photos/${currentEvent.id}`)
+        .then(r => r.ok ? r.json() : null)
+        .then(d => {
+          if (!d) return;
+          mgrPaidPhotoSet = new Set(d.paidPhotoIds);
+          if (paidEl) paidEl.textContent = d.photosSoldCount ?? mgrPaidPhotoSet.size;
+        })
+        .catch(() => {});
+    }
+
+    // Render download permission toggles panel (collapsible)
     renderDownloadPermissionsPanel();
-    // QR renders only when user clicks the QR tab — never block photo loading
     clearInterval(syncInterval);
     syncInterval = setInterval(()=>{ syncFavorites(); syncAlbum(); }, 10000);
   }catch(e){
@@ -307,12 +343,64 @@ async function openEvent(eventId){
   }
 }
 
+/** Shows a placeholder in the library tab with a prominent "Show Library" button. */
+function _renderLibraryPlaceholder(){
+  const lib = document.getElementById('photo-library');
+  if (!lib) return;
+  lib.innerHTML = `
+    <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;padding:3rem 1rem;gap:1rem;text-align:center">
+      <div style="font-size:48px">🖼️</div>
+      <div style="font-weight:600;font-size:16px;color:var(--text)">Library not loaded</div>
+      <div style="font-size:13px;color:var(--muted);max-width:320px">Thumbnails are loaded on demand to save bandwidth. Click below to load the photo library for this event.</div>
+      <button class="btn btn-primary" style="gap:8px;padding:0 24px;height:42px;font-size:14px" onclick="loadLibraryOnDemand()">
+        📂 Show Library
+      </button>
+    </div>`;
+}
+
+/** Fetches photos from the server and renders the library. Called by the Show Library button.
+ * Uses the background prefetch result if already available (no extra network round-trip). */
+async function loadLibraryOnDemand(){
+  if (!currentEvent) return;
+  const lib = document.getElementById('photo-library');
+  if (lib) lib.innerHTML = `<div class="skel-grid">${Array(12).fill('<div class="skel-thumb skeleton"></div>').join('')}</div>`;
+  try {
+    // Await background prefetch (already in-flight or done — no extra request needed)
+    const data = _mgrPhotosPrefetchPromise ? await _mgrPhotosPrefetchPromise : null;
+    if (!data) { showBanner('Failed to load library', 'err'); _renderLibraryPlaceholder(); return; }
+    const photos = data.photos || [];
+    mgrAllPhotos = photos;
+    mgrPhotosLoaded = true;
+    const withFaces = photos.filter(p=>p.has_faces).length;
+    document.getElementById('stat-total').textContent = photos.length;
+    document.getElementById('stat-indexed').textContent = withFaces;
+    document.getElementById('stat-general').textContent = photos.length - withFaces;
+    renderLibrary(photos);
+    syncFavorites();
+    syncAlbum();
+  } catch(e) {
+    if (!['ACCESS_REVOKED','SESSION_EXPIRED'].includes(e.message)) {
+      showBanner('Failed to load library','err');
+      _renderLibraryPlaceholder();
+    }
+  }
+}
+
+let mgrDlPanelCollapsed = true; // collapsed by default — user expands when needed
+
+function toggleDlPanel() {
+  mgrDlPanelCollapsed = !mgrDlPanelCollapsed;
+  const body = document.getElementById('mgr-dl-perm-body');
+  const arrow = document.getElementById('mgr-dl-perm-arrow');
+  if (body) body.style.display = mgrDlPanelCollapsed ? 'none' : 'block';
+  if (arrow) arrow.textContent = mgrDlPanelCollapsed ? '▶' : '▼';
+}
+
 /**
  * Renders (or refreshes) the download permissions panel in the manager event detail.
- * Placed right above the tabs — injected into a dedicated anchor div.
+ * Placed right above the tabs — injected into a dedicated anchor div. Collapsible.
  */
 function renderDownloadPermissionsPanel() {
-
   if (!currentEvent) return;
   let panel = document.getElementById('mgr-dl-perm-panel');
   if (!panel) {
@@ -328,57 +416,69 @@ function renderDownloadPermissionsPanel() {
   const paidOn    = currentEvent.allow_paid_download    === true;
   const price     = currentEvent.price_per_photo || '';
 
+  // Build status summary for collapsed view
+  const statusParts = [];
+  if (clientOn)  statusParts.push('Client ✓');
+  if (visitorOn) statusParts.push('Visitor ✓');
+  if (paidOn)    statusParts.push(`Paid ₹${parseFloat(price||0).toFixed(0)}`);
+  const statusSummary = statusParts.length ? statusParts.join(' · ') : 'All downloads off';
+
   panel.innerHTML = `
-    <div class="dl-perm-panel">
-      <div class="dl-perm-header">
-        <span class="dl-perm-title">📥 Download Permissions</span>
-        <span class="dl-perm-sub">Control who can download photos from this event</span>
+    <div class="dl-perm-panel" style="padding:0;overflow:hidden">
+      <div class="dl-perm-header" onclick="toggleDlPanel()" style="cursor:pointer;user-select:none;display:flex;align-items:center;justify-content:space-between;padding:.85rem 1.25rem">
+        <div style="display:flex;align-items:center;gap:.5rem">
+          <span class="dl-perm-title">&#x1F4E5; Download Permissions</span>
+          ${mgrDlPanelCollapsed ? `<span style="font-size:12px;color:var(--muted);margin-left:.5rem">${statusSummary}</span>` : ''}
+        </div>
+        <span id="mgr-dl-perm-arrow" style="font-size:12px;color:var(--muted);transition:transform .2s">${mgrDlPanelCollapsed ? '&#x25B6;' : '&#x25BC;'}</span>
       </div>
-      <div class="dl-perm-toggles">
-        <div class="dl-perm-row">
-          <div class="dl-perm-info">
-            <span class="dl-perm-label">👤 Client Downloads</span>
-            <span class="dl-perm-desc">Free download for clients (disables paid mode)</span>
+      <div id="mgr-dl-perm-body" style="display:${mgrDlPanelCollapsed ? 'none' : 'block'};padding:0 1.25rem 1.25rem">
+        <div class="dl-perm-toggles">
+          <div class="dl-perm-row">
+            <div class="dl-perm-info">
+              <span class="dl-perm-label">👤 Client Downloads</span>
+              <span class="dl-perm-desc">Free download for clients (disables paid mode)</span>
+            </div>
+            <button id="mgr-toggle-client" class="dl-toggle ${clientOn?'on':''}" ${paidOn?'disabled title="Disable paid downloads first"':''}
+              onclick="toggleDownloadPermission('client')">
+              <span class="dl-toggle-knob"></span>
+            </button>
+            <span class="dl-perm-status ${clientOn?'status-on':'status-off'}">${clientOn?'Enabled':'Disabled'}</span>
           </div>
-          <button id="mgr-toggle-client" class="dl-toggle ${clientOn?'on':''}" ${paidOn?'disabled title="Disable paid downloads first"':''}
-            onclick="toggleDownloadPermission('client')">
-            <span class="dl-toggle-knob"></span>
-          </button>
-          <span class="dl-perm-status ${clientOn?'status-on':'status-off'}">${clientOn?'Enabled':'Disabled'}</span>
+          <div class="dl-perm-divider"></div>
+          <div class="dl-perm-row">
+            <div class="dl-perm-info">
+              <span class="dl-perm-label">🔍 Visitor Downloads</span>
+              <span class="dl-perm-desc">Allow visitors &amp; collab members to download (1300px)</span>
+            </div>
+            <button id="mgr-toggle-visitor" class="dl-toggle ${visitorOn?'on':''}" 
+              onclick="toggleDownloadPermission('visitor')">
+              <span class="dl-toggle-knob"></span>
+            </button>
+            <span class="dl-perm-status ${visitorOn?'status-on':'status-off'}">${visitorOn?'Enabled':'Disabled'}</span>
+          </div>
+          <div class="dl-perm-divider"></div>
+          <div class="dl-perm-row">
+            <div class="dl-perm-info">
+              <span class="dl-perm-label">💳 Paid Photo Downloads</span>
+              <span class="dl-perm-desc">Clients pay per photo to download (disables free mode)</span>
+            </div>
+            <button id="mgr-toggle-paid" class="dl-toggle ${paidOn?'on':''}" ${clientOn?'disabled title="Disable free client downloads first"':''}
+              onclick="toggleDownloadPermission('paid')">
+              <span class="dl-toggle-knob"></span>
+            </button>
+            <span class="dl-perm-status ${paidOn?'status-on':'status-off'}">${paidOn?'Active':'Off'}</span>
+          </div>
+          ${paidOn ? `
+          <div class="dl-price-row" id="mgr-price-row">
+            <span class="dl-price-label">₹ Price per photo</span>
+            <div class="dl-price-input-wrap">
+              <span class="dl-price-rupee">₹</span>
+              <input id="mgr-price-input" type="number" min="1" step="1" value="${price}" placeholder="e.g. 250" class="dl-price-input">
+            </div>
+            <button class="dl-price-save" onclick="savePricePerPhoto()">Save Price</button>
+          </div>` : ''}
         </div>
-        <div class="dl-perm-divider"></div>
-        <div class="dl-perm-row">
-          <div class="dl-perm-info">
-            <span class="dl-perm-label">🔍 Visitor Downloads</span>
-            <span class="dl-perm-desc">Allow visitors &amp; collab members to download (1300px)</span>
-          </div>
-          <button id="mgr-toggle-visitor" class="dl-toggle ${visitorOn?'on':''}" 
-            onclick="toggleDownloadPermission('visitor')">
-            <span class="dl-toggle-knob"></span>
-          </button>
-          <span class="dl-perm-status ${visitorOn?'status-on':'status-off'}">${visitorOn?'Enabled':'Disabled'}</span>
-        </div>
-        <div class="dl-perm-divider"></div>
-        <div class="dl-perm-row">
-          <div class="dl-perm-info">
-            <span class="dl-perm-label">💳 Paid Photo Downloads</span>
-            <span class="dl-perm-desc">Clients pay per photo to download (disables free mode)</span>
-          </div>
-          <button id="mgr-toggle-paid" class="dl-toggle ${paidOn?'on':''}" ${clientOn?'disabled title="Disable free client downloads first"':''}
-            onclick="toggleDownloadPermission('paid')">
-            <span class="dl-toggle-knob"></span>
-          </button>
-          <span class="dl-perm-status ${paidOn?'status-on':'status-off'}">${paidOn?'Active':'Off'}</span>
-        </div>
-        ${paidOn ? `
-        <div class="dl-price-row" id="mgr-price-row">
-          <span class="dl-price-label">₹ Price per photo</span>
-          <div class="dl-price-input-wrap">
-            <span class="dl-price-rupee">₹</span>
-            <input id="mgr-price-input" type="number" min="1" step="1" value="${price}" placeholder="e.g. 250" class="dl-price-input">
-          </div>
-          <button class="dl-price-save" onclick="savePricePerPhoto()">Save Price</button>
-        </div>` : ''}
       </div>
     </div>
   `;
@@ -575,20 +675,44 @@ function switchTab(tab){
     if(el) el.style.display=t===tab?'block':'none';
   });
   if(tab==='upload'&&currentEvent) refreshCompressionPanel();
-  if(tab==='library'&&currentEvent) { refreshLibrary(); syncFavorites(); syncAlbum(); }
+  if(tab==='library'&&currentEvent) {
+    // Only auto-refresh if library is already loaded; otherwise show placeholder
+    if(mgrPhotosLoaded) { refreshLibrary(); syncFavorites(); syncAlbum(); }
+    else { _renderLibraryPlaceholder(); }
+  }
   if(tab==='general'&&currentEvent) loadGeneralPhotos();
   if(tab==='album'&&currentEvent) refreshUserFlags().then(loadMgrAlbum);
   if(tab==='clients'&&currentEvent) checkClient();
   if(tab==='favorites'&&currentEvent) { renderMgrFavorites(); syncFavorites(); }
+  if(tab==='library'&&currentEvent) {
+    if(mgrPhotosLoaded) syncAlbum();
+    // Re-fetch paid IDs so ₹ Sold badges reflect latest purchases
+    if (currentEvent.allow_paid_download) {
+      apiFetch(`/payments/event-paid-photos/${currentEvent.id}`)
+        .then(r => r.ok ? r.json() : null)
+        .then(d => {
+          if (!d) return;
+          mgrPaidPhotoSet = new Set(d.paidPhotoIds);
+          const paidEl = document.getElementById('stat-paid');
+          if (paidEl) paidEl.textContent = d.photosSoldCount ?? mgrPaidPhotoSet.size;
+          // Re-render if library is still open
+          if (mgrPhotosLoaded && document.querySelector('.tab.active')?.dataset.tab === 'library') {
+            renderLibrary();
+          }
+        })
+        .catch(() => {});
+    }
+  }
   if(tab==='qr') renderBrandedQR();
   if(tab==='revenue'&&currentEvent) renderRevenueTab();
+
 }
 
 
 
 // ── Revenue Tab ────────────────────────────────────────────────────────────────
 
-async function renderRevenueTab() {
+async function renderRevenueTab(forceRefresh) {
   if (!currentEvent) return;
   const el = document.getElementById('revenue-content');
   if (!el) return;
@@ -606,45 +730,87 @@ async function renderRevenueTab() {
 
   el.innerHTML = `<div class="skel-grid" style="height:200px"><div class="skel-card skeleton" style="height:100px"></div><div class="skel-card skeleton" style="height:100px"></div><div class="skel-card skeleton" style="height:100px"></div></div>`;
 
+  // Keep a ref so the inline refresh button can call back
+  window._mgrRevenueEvent = currentEvent.id;
+
   try {
     const r = await apiFetch(`/payments/event-revenue/${currentEvent.id}`);
     if (!r.ok) { el.innerHTML = '<div class="alert alert-err">Failed to load revenue data</div>'; return; }
-    const { summary, orders } = await r.json();
+    const { summary, orders, purchasedPhotoIds } = await r.json();
+
+    // Sync paid photo set + stat card so library badges stay current without a hard refresh
+    if (Array.isArray(purchasedPhotoIds)) {
+      mgrPaidPhotoSet = new Set(purchasedPhotoIds);
+      const paidEl = document.getElementById('stat-paid');
+      if (paidEl) paidEl.textContent = summary.photosPurchased;
+    }
+
+    // Build a thumbUrl lookup from already-loaded photos
+    const photoThumbMap = {};
+    (mgrAllPhotos || []).forEach(p => { photoThumbMap[p.id] = p.thumbUrl; });
 
     el.innerHTML = `
       <div class="rev-dashboard">
+        <div style="display:flex;align-items:center;justify-content:flex-end;margin-bottom:.75rem">
+          <button class="btn btn-sm" onclick="renderRevenueTab()" style="gap:6px;font-size:13px">
+            &#x21BB; Refresh
+          </button>
+        </div>
         <div class="rev-summary-grid">
           <div class="rev-stat-card rev-stat-green">
-            <div class="rev-stat-icon">₹</div>
-            <div class="rev-stat-value">₹${summary.totalRevenue.toFixed(2)}</div>
+            <div class="rev-stat-icon">\u20b9</div>
+            <div class="rev-stat-value">\u20b9${summary.totalRevenue.toFixed(2)}</div>
             <div class="rev-stat-label">Total Revenue</div>
           </div>
           <div class="rev-stat-card rev-stat-blue">
-            <div class="rev-stat-icon">🧾</div>
+            <div class="rev-stat-icon">\ud83e\uddfe</div>
             <div class="rev-stat-value">${summary.orderCount}</div>
-            <div class="rev-stat-label">Orders</div>
+            <div class="rev-stat-label">Paid Orders</div>
           </div>
           <div class="rev-stat-card rev-stat-purple">
-            <div class="rev-stat-icon">📸</div>
+            <div class="rev-stat-icon">\ud83d\udcf8</div>
             <div class="rev-stat-value">${summary.photosPurchased}</div>
             <div class="rev-stat-label">Photos Sold</div>
           </div>
           <div class="rev-stat-card rev-stat-amber">
-            <div class="rev-stat-icon">💰</div>
-            <div class="rev-stat-value">₹${currentEvent.price_per_photo ? parseFloat(currentEvent.price_per_photo).toFixed(2) : '—'}</div>
+            <div class="rev-stat-icon">\ud83d\udcb0</div>
+            <div class="rev-stat-value">\u20b9${currentEvent.price_per_photo ? parseFloat(currentEvent.price_per_photo).toFixed(2) : '\u2014'}</div>
             <div class="rev-stat-label">Price / Photo</div>
           </div>
         </div>
 
         ${orders.length === 0 ? `
-          <div class="rev-empty-orders">No paid orders yet for this event.</div>
+          <div class="rev-empty-orders">No orders yet for this event.</div>
         ` : `
           <div class="rev-orders-header">
             <span>Order History</span>
             <span style="font-size:12px;color:var(--muted)">${orders.length} order${orders.length!==1?'s':''}</span>
+
           </div>
-          <div class="rev-orders-list">
-            ${orders.map(o => `
+          <div class="rev-orders-list" style="max-height:calc(5 * 130px);overflow-y:auto;padding-right:2px">
+            ${orders.map(o => {
+              const isPaid    = o.status === 'paid';
+              const isFailed  = o.status === 'failed';
+              const statusBadge = isPaid
+                ? `<span style="display:inline-flex;align-items:center;gap:4px;padding:2px 9px;border-radius:20px;font-size:11px;font-weight:700;background:rgba(22,163,74,.12);color:#16a34a;border:1px solid rgba(22,163,74,.3)">🟢 Paid</span>`
+                : isFailed
+                  ? `<span style="display:inline-flex;align-items:center;gap:4px;padding:2px 9px;border-radius:20px;font-size:11px;font-weight:700;background:rgba(239,68,68,.12);color:#dc2626;border:1px solid rgba(239,68,68,.3)">🔴 Failed</span>`
+                  : `<span style="display:inline-flex;align-items:center;gap:4px;padding:2px 9px;border-radius:20px;font-size:11px;font-weight:700;background:rgba(245,158,11,.12);color:#d97706;border:1px solid rgba(245,158,11,.3)">⏳ Pending</span>`;
+
+              // Photo thumbnail strip from photo_ids
+              const thumbIds = Array.isArray(o.photo_ids) ? o.photo_ids : [];
+              const thumbsHtml = thumbIds.length ? `
+                <div style="display:flex;gap:4px;margin-top:.6rem;flex-wrap:wrap">
+                  ${thumbIds.slice(0, 8).map(pid => {
+                    const tUrl = photoThumbMap[pid];
+                    return tUrl
+                      ? `<img src="${tUrl}" style="width:40px;height:40px;object-fit:cover;border-radius:6px;border:.5px solid var(--border)" loading="lazy" onerror="this.style.display='none'">`
+                      : `<span style="width:40px;height:40px;border-radius:6px;background:var(--bg);border:.5px solid var(--border);display:inline-flex;align-items:center;justify-content:center;font-size:10px;color:var(--hint)">📷</span>`;
+                  }).join('')}
+                  ${thumbIds.length > 8 ? `<span style="width:40px;height:40px;border-radius:6px;background:var(--bg);border:.5px solid var(--border);display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:600;color:var(--muted)">+${thumbIds.length-8}</span>` : ''}
+                </div>` : '';
+
+              return `
               <div class="rev-order-card ${o.settled_with_manager ? 'rev-settled' : ''}">
                 <div class="rev-order-top">
                   <div class="rev-order-client">
@@ -654,20 +820,25 @@ async function renderRevenueTab() {
                       <div class="rev-order-meta">${new Date(o.created_at).toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'})} · ${o.photo_count} photo${o.photo_count!==1?'s':''}</div>
                     </div>
                   </div>
-                  <div class="rev-order-amount">₹${parseFloat(o.total_amount).toFixed(2)}</div>
+                  <div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px">
+                    ${statusBadge}
+                    ${isPaid ? `<div class="rev-order-amount">₹${parseFloat(o.total_amount).toFixed(2)}</div>` : ''}
+                  </div>
                 </div>
+                ${thumbsHtml}
                 <div class="rev-order-ids">
                   <span class="rev-id-pill">Order: ${o.razorpay_order_id}</span>
                   ${o.razorpay_payment_id ? `<span class="rev-id-pill">Pay: ${o.razorpay_payment_id}</span>` : ''}
                 </div>
+                ${isPaid ? `
                 <div class="rev-order-footer">
                   ${o.settled_with_manager
                     ? `<span class="rev-settled-badge">✓ Settled · Ref: ${o.settlement_txn_id}</span>`
-                    : `<span class="rev-unsettled-badge">⏳ Awaiting settlement</span>`
+                    : `<span class="rev-unsettled-badge">⏳ Awaiting settlement from admin</span>`
                   }
-                </div>
-              </div>
-            `).join('')}
+                </div>` : ''}
+              </div>`;
+            }).join('')}
           </div>
         `}
       </div>
@@ -834,12 +1005,14 @@ async function resetClientPw() {
 function renderLibrary(photos){
   const lib=document.getElementById('photo-library');
   if(!photos.length){ lib.innerHTML='<div class="empty"><div class="empty-icon">📷</div><div class="empty-title">No photos uploaded yet</div></div>'; return; }
+  const isPaid = currentEvent?.allow_paid_download;
   lib.innerHTML=`<div class="photo-grid">${photos.map(p=>`
     <div class="photo-thumb" style="position:relative">
       <img src="${p.thumbUrl}" loading="lazy" onerror="this.onerror=null;this.parentElement.innerHTML='<span>${p.rustfs_object_id.slice(0,8)}</span>'">
       <button class="fav-btn ${mgrFavSet.has(p.id)?'active':''}" data-fav-id="${p.id}" onclick="event.stopPropagation();toggleMgrFav('${p.id}')">${mgrFavSet.has(p.id)?'♥':'♡'}</button>
       ${featureAlbum?`<button class="fav-btn ${mgrAlbumSet.has(p.id)?'active':''}" data-album-id="${p.id}" onclick="event.stopPropagation();toggleMgrAlbum('${p.id}')" style="bottom:8px;top:auto;right:auto;left:8px;background:${mgrAlbumSet.has(p.id)?'rgba(217,119,6,0.9)':'rgba(30,30,46,0.75)'}" title="${mgrAlbumSet.has(p.id)?'Remove from album':'Add to album'}">${mgrAlbumSet.has(p.id)?'📚':'📖'}</button>`:''}
       <button class="del-btn" onclick="event.stopPropagation();deletePhoto('${p.id}','${esc(p.rustfs_object_id)}')" title="Delete photo">✕</button>
+      ${isPaid && mgrPaidPhotoSet.has(p.id) ? '<span class="paid-badge" style="top:auto;bottom:5px;left:5px">₹ Sold</span>' : ''}
     </div>
   `).join('')}</div>`;
 }
@@ -1083,7 +1256,7 @@ async function downloadQR(){
 
 // ── Manager Favorites ──
 let mgrFavSet = new Set();
-let mgrAllPhotos = [];
+
 async function loadMgrFavorites(){
   mgrFavSet.clear();
   if(!currentEvent) return;
@@ -1095,43 +1268,54 @@ async function loadMgrFavorites(){
   }catch(e){if(!['ACCESS_REVOKED', 'SESSION_EXPIRED'].includes(e.message))console.error('Load mgr favs error',e);}
 }
 
+// Guards syncFavorites from overwriting optimistic UI for 15s after a toggle
+let _mgrFavSyncPaused = false;
+let _mgrFavSyncPauseTimer = null;
+
 async function toggleMgrFav(photoId){
   if(!currentEvent) return;
-  const isFav=mgrFavSet.has(photoId);
+  const isFav = mgrFavSet.has(photoId);
+  const willBeFav = !isFav;
+
+  // Optimistic UI
   const btns = document.querySelectorAll(`[data-fav-id="${photoId}"]`);
   btns.forEach(btn => {
     btn.classList.add('pop-anim');
-    setTimeout(()=>btn.classList.remove('pop-anim'), 300);
-    btn.classList.toggle('active', !isFav);
-    btn.textContent = !isFav ? '♥' : '♡';
+    setTimeout(() => btn.classList.remove('pop-anim'), 300);
+    btn.classList.toggle('active', willBeFav);
+    btn.textContent = willBeFav ? '♥' : '♡';
   });
+  if (willBeFav) mgrFavSet.add(photoId); else mgrFavSet.delete(photoId);
+
+  // Pause sync for 15s
+  _mgrFavSyncPaused = true;
+  clearTimeout(_mgrFavSyncPauseTimer);
+  _mgrFavSyncPauseTimer = setTimeout(() => { _mgrFavSyncPaused = false; }, 15000);
+
   try{
     if(isFav){
-      await apiFetch(`/favorites/${currentEvent.id}/${photoId}`,{method:'DELETE'});
-      mgrFavSet.delete(photoId);
+      await apiFetch(`/favorites/${currentEvent.id}/${photoId}`, {method:'DELETE'});
     } else {
-      await apiFetch(`/favorites/${currentEvent.id}/${photoId}`,{method:'POST'});
-      mgrFavSet.add(photoId);
+      const r = await apiFetch(`/favorites/${currentEvent.id}/${photoId}`, {method:'POST'});
+      if(!r.ok){ const d=await r.json().catch(()=>({})); showBanner(d.error||'Failed','err'); throw new Error(); }
     }
-    if (document.querySelector('.tab.active')?.dataset.tab === 'favorites') {
-      setTimeout(() => {
-        if (!mgrFavSet.has(photoId) && document.querySelector('.tab.active')?.dataset.tab === 'favorites') {
-          renderMgrFavorites();
-        }
-      }, 4000);
+    if (!willBeFav && document.querySelector('.tab.active')?.dataset.tab === 'favorites') {
+      renderMgrFavorites();
     }
-  }catch(e){
-    if(!['ACCESS_REVOKED', 'SESSION_EXPIRED'].includes(e.message)){
-      btns.forEach(btn => {
-        btn.classList.toggle('active', isFav);
-        btn.textContent = isFav ? '♥' : '♡';
-      });
-    }
+  } catch(e){
+    // Rollback
+    if(willBeFav) mgrFavSet.delete(photoId); else mgrFavSet.add(photoId);
+    btns.forEach(btn => {
+      btn.classList.toggle('active', isFav);
+      btn.textContent = isFav ? '♥' : '♡';
+    });
+    if (!['ACCESS_REVOKED','SESSION_EXPIRED'].includes(e.message)) showBanner('Failed to update favorite', 'err');
   }
 }
 
 async function syncFavorites() {
   if(!currentEvent) return;
+  if (_mgrFavSyncPaused) return;
   try {
     const r = await apiFetch(`/favorites/${currentEvent.id}`);
     if(!r.ok) return;
@@ -1165,14 +1349,17 @@ function renderMgrFavorites(){
   }
   countEl.textContent=`${mgrFavSet.size} favorite${mgrFavSet.size!==1?'s':''}`;
   dlBtn.style.display='inline-flex';
+  const isPaid = currentEvent?.allow_paid_download;
   const favPhotos=mgrAllPhotos.filter(p=>mgrFavSet.has(p.id));
   lib.innerHTML=`<div class="photo-grid">${favPhotos.map(p=>`
     <div class="photo-thumb">
       <img src="${p.thumbUrl}" loading="lazy">
       <button class="fav-btn active" data-fav-id="${p.id}" onclick="event.stopPropagation();toggleMgrFav('${p.id}')">♥</button>
+      ${isPaid && mgrPaidPhotoSet.has(p.id) ? '<span class="paid-badge" style="top:auto;bottom:5px;left:5px">₹ Sold</span>' : ''}
     </div>
   `).join('')}</div>`;
 }
+
 
 async function downloadMgrFavs(){
   const favPhotos=mgrAllPhotos.filter(p=>mgrFavSet.has(p.id));
@@ -1412,11 +1599,14 @@ async function loadMgrAlbum(){
       return;
     }
 
+    const isPaid = currentEvent?.allow_paid_download;
     if(libEl) libEl.innerHTML=`<div class="photo-grid">${mgrAlbumPhotos.map(p=>`
       <div class="photo-thumb" style="position:relative">
         <img src="${p.thumbUrl}" loading="lazy" onerror="this.onerror=null;this.parentElement.innerHTML='<span>Error</span>'">
         <button class="fav-btn active" onclick="event.stopPropagation();toggleMgrAlbum('${p.id}')" title="Remove from album">📚</button>
+        ${isPaid && mgrPaidPhotoSet.has(p.id) ? '<span class="paid-badge" style="top:auto;bottom:5px;left:5px">₹ Sold</span>' : ''}
       </div>`).join('')}</div>`;
+
   }catch(e){ if(!['ACCESS_REVOKED','SESSION_EXPIRED'].includes(e.message)) showBanner('Failed to load album','err'); }
 }
 

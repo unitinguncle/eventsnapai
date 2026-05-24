@@ -258,9 +258,45 @@ router.delete('/:eventId/manager-delete', requireManager, validateUuid('eventId'
 });
 
 /**
+ * GET /events/:eventId
+ * Manager fetches event metadata only (no photos) — used for instant event open.
+ * Photos are fetched separately on demand via GET /events/:eventId/photos.
+ */
+router.get('/:eventId', requireManager, validateUuid('eventId'), async (req, res) => {
+  const { eventId } = req.params;
+  const userId = req.user?.userId;
+
+  try {
+    // Verify manager has access (admin bypass)
+    if (req.userRole !== 'admin') {
+      const access = await db.query(
+        'SELECT 1 FROM event_access WHERE user_id = $1 AND event_id = $2',
+        [userId, eventId]
+      );
+      if (!access.rows.length) return res.status(403).json({ error: 'No access to this event' });
+    }
+
+    const result = await db.query(
+      `SELECT id, name, bucket_name, jpeg_quality, is_collaborative,
+              allow_client_download, allow_visitor_download,
+              allow_paid_download, price_per_photo, created_at
+       FROM events WHERE id = $1`,
+      [eventId]
+    );
+    if (!result.rows.length) return res.status(404).json({ error: 'Event not found' });
+
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error('Get event error:', err.message);
+    res.status(500).json({ error: 'Failed to load event' });
+  }
+});
+
+/**
  * GET /events/:eventId/clients
  * Returns any clients explicitly linked to this event (used by managers).
  */
+
 router.get('/:eventId/clients', requireManager, validateUuid('eventId'), async (req, res) => {
   const { eventId } = req.params;
 

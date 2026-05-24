@@ -25,14 +25,17 @@ router.get('/:eventId', requireUser, validateUuid('eventId'), async (req, res) =
       }
     }
 
+    // DISTINCT: multiple users can mark the same photo; return each photo once
     const result = await db.query(
-      `SELECT pf.photo_id, pf.marked_at
+      `SELECT DISTINCT pf.photo_id, MIN(pf.marked_at) AS marked_at
        FROM photo_favorites pf
        WHERE pf.event_id = $1
-       ORDER BY pf.marked_at DESC`,
+       GROUP BY pf.photo_id
+       ORDER BY MIN(pf.marked_at) DESC`,
       [eventId]
     );
     res.json(result.rows);
+
   } catch (err) {
     console.error('List favorites error:', err.message);
     res.status(500).json({ error: 'Failed to list favorites' });
@@ -113,7 +116,7 @@ router.post('/:eventId/:photoId', requireUser, validateUuid('eventId', 'photoId'
     await db.query(
       `INSERT INTO photo_favorites (event_id, photo_id, marked_by)
        VALUES ($1, $2, $3)
-       ON CONFLICT (event_id, photo_id) DO NOTHING`,
+       ON CONFLICT (event_id, photo_id, marked_by) DO NOTHING`,
       [eventId, photoId, userId]
     );
     res.status(201).json({ favorited: true });
@@ -135,9 +138,11 @@ router.delete('/:eventId/:photoId', requireUser, validateUuid('eventId', 'photoI
   const userId = req.user?.userId;
 
   try {
+    // Only remove the current user's favourite row.
+    // If another user also marked this photo, it remains favourited for them.
     await db.query(
-      'DELETE FROM photo_favorites WHERE event_id = $1 AND photo_id = $2',
-      [eventId, photoId]
+      'DELETE FROM photo_favorites WHERE event_id = $1 AND photo_id = $2 AND marked_by = $3',
+      [eventId, photoId, userId]
     );
     res.json({ unfavorited: true });
   } catch (err) {

@@ -57,6 +57,11 @@
       <div class="stat-card"><div class="stat-value" id="stat-total">—</div><div class="stat-label">Photos</div></div>
       <div class="stat-card"><div class="stat-value" id="stat-faces">—</div><div class="stat-label">With Faces</div></div>
       <div class="stat-card"><div class="stat-value" id="stat-favs">—</div><div class="stat-label">Favorites</div></div>
+      <div class="stat-card" id="stat-paid-card" style="display:none">
+        <div class="stat-value" id="stat-paid-count" style="color:#16a34a">0</div>
+        <div class="stat-label">Purchased</div>
+        <button id="dl-all-paid-btn" onclick="downloadAllPaidPhotos()" style="display:none;margin-top:4px;font-size:10px;height:22px;padding:0 8px;background:#16a34a;color:#fff;border:none;border-radius:10px;cursor:pointer;font-weight:600">⬇ Download All</button>
+      </div>
     </div>
 
     <div class="tabs">
@@ -72,9 +77,12 @@
     </div>
 
     <div id="tab-favorites" style="display:none">
-      <div id="fav-toolbar" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem">
+      <div id="fav-toolbar" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem;flex-wrap:wrap;gap:8px">
         <div id="fav-count" style="font-size:13px;color:var(--muted)"></div>
-        <button class="btn btn-sm btn-primary" id="dl-all-favs" onclick="downloadAllFavs()" style="display:none">⬇ Download All Favorites</button>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="btn btn-sm" id="fav-select-btn" onclick="toggleFavSelectMode()" style="display:none">☑ Select</button>
+          <button class="btn btn-sm btn-primary" id="dl-all-favs" onclick="downloadAllFavs()" style="display:none">⬇ Download All</button>
+        </div>
       </div>
       <div id="fav-library"></div>
     </div>
@@ -90,7 +98,10 @@
       <div id="cli-album-content" style="display:none">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem;flex-wrap:wrap;gap:8px">
           <div id="cli-album-count" style="font-size:13px;color:var(--muted)"></div>
-          <button class="btn btn-sm btn-primary" id="dl-cli-album" onclick="downloadCliAlbum()" style="display:none">⬇ Download All</button>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <button class="btn btn-sm" id="album-select-btn" onclick="toggleAlbumSelectMode()" style="display:none">☑ Select</button>
+            <button class="btn btn-sm btn-primary" id="dl-cli-album" onclick="downloadCliAlbum()" style="display:none">⬇ Download All</button>
+          </div>
         </div>
         <div id="cli-album-library"></div>
       </div>
@@ -182,8 +193,9 @@
   </div>
   <button id="lb-next" class="lb-nav lb-nav-next" onclick="lbNavigate(1)" style="display:none">❯</button>
   <div class="lb-bar">
-    <button id="lb-fav-btn" class="lb-btn" onclick="toggleLbFav()">♡ Favorite</button>
-    <button id="lb-download-btn" class="lb-btn" onclick="downloadCurrentPhoto()">⬇ Download</button>
+    <button id="lb-fav-btn" class="lb-btn" onclick="toggleLbFav()">&#x2661; Favorite</button>
+    <button id="lb-album-btn" class="lb-btn" onclick="toggleLbAlbum()" style="display:none">&#x1F4D6; Album</button>
+    <button id="lb-download-btn" class="lb-btn" onclick="downloadCurrentPhoto()">&#x2B07; Download</button>
     <button class="lb-btn" onclick="closeLb()">Close</button>
   </div>
 </div>
@@ -236,7 +248,7 @@
   </div>
 </div>
 
-<script src="script.js"></script>
+<script src="script.js?v=2"></script>
 
 <div id="cli-notif-panel" style="
   display:none; position:fixed; top:0; right:0; width:360px; height:100vh;

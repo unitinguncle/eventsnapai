@@ -13,6 +13,12 @@ const razorpay = new Razorpay({
   key_secret: process.env.RAZORPAY_KEY_SECRET,
 });
 
+// Warn at startup if credentials are missing — avoids silent failures where
+// razorpay.orders.create() returns 401 and the frontend shows nothing.
+if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
+  console.warn('[payments] WARNING: RAZORPAY_KEY_ID or RAZORPAY_KEY_SECRET is not set. Paid downloads will fail.');
+}
+
 // ── Webhook signature verification middleware ─────────────────────────────────
 // Razorpay sends the raw body — must be parsed as raw bytes, not JSON, for HMAC.
 // We mount this BEFORE express.json() in the app using express.raw().
@@ -60,7 +66,7 @@ router.post('/create-order', requireUser, async (req, res) => {
     // Load event + verify client access
     const [evResult, accessResult] = await Promise.all([
       db.query(
-        `SELECT id, name, allow_paid_download, price_per_photo,
+        `SELECT e.id, e.name, e.allow_paid_download, e.price_per_photo,
                 u.display_name AS manager_name
          FROM events e
          LEFT JOIN users u ON u.id = e.owner_id
@@ -172,6 +178,7 @@ router.post('/create-order', requireUser, async (req, res) => {
       photoCount:      chargeableIds.length,
       chargeableIds,
       alreadyPaidIds: [...alreadyPaidIds],
+      eventId,                           // captured at order-creation time for safe frontend closure
       eventName:       event.name,
       managerName:     event.manager_name || '',
       clientName:      client.display_name || '',
@@ -180,6 +187,98 @@ router.post('/create-order', requireUser, async (req, res) => {
   } catch (err) {
     console.error('[payments] create-order error:', err.message);
     res.status(500).json({ error: 'Failed to create payment order' });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /payments/verify
+// Client-side verification: called from the Razorpay JS handler callback.
+// Accepts the three fields Razorpay returns after a successful payment and
+// verifies the HMAC signature server-side — equivalent security to the webhook.
+// This makes payment confirmation work instantly even when webhooks are delayed
+// or never arrive (NAT, Razorpay test mode, etc.).
+// The webhook remains as a backup for cases where the browser tab closes.
+// ─────────────────────────────────────────────────────────────────────────────
+router.post('/verify', requireUser, async (req, res) => {
+  const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+  const clientId = req.user.userId;
+
+  if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+    return res.status(400).json({ error: 'razorpay_order_id, razorpay_payment_id, and razorpay_signature are required' });
+  }
+
+  // Verify HMAC — same algorithm Razorpay uses for webhooks
+  const expectedSignature = crypto
+    .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+    .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+    .digest('hex');
+
+  if (!crypto.timingSafeEqual(Buffer.from(expectedSignature), Buffer.from(razorpay_signature))) {
+    console.warn(`[payments/verify] Invalid signature for order ${razorpay_order_id} — possible tampered request`);
+    return res.status(400).json({ error: 'Invalid payment signature — verification failed' });
+  }
+
+  try {
+    // Look up the order — only the owning client can verify their own payment
+    const orderResult = await db.query(
+      `SELECT po.*, e.name AS event_name, e.owner_id,
+              uc.display_name AS client_name, uc.email AS client_email,
+              um.display_name AS manager_name, um.email AS manager_email
+       FROM payment_orders po
+       JOIN events e ON e.id = po.event_id
+       JOIN users uc ON uc.id = po.client_id
+       LEFT JOIN users um ON um.id = e.owner_id
+       WHERE po.razorpay_order_id = $1 AND po.client_id = $2`,
+      [razorpay_order_id, clientId]
+    );
+
+    if (!orderResult.rows.length) {
+      return res.status(404).json({ error: 'Order not found or does not belong to this client' });
+    }
+
+    const order = orderResult.rows[0];
+
+    // Idempotent — if already marked paid (by webhook arriving first), return success
+    if (order.status === 'paid') {
+      return res.json({ verified: true, alreadyPaid: true });
+    }
+
+    // Mark payment_orders as paid
+    await db.query(
+      `UPDATE payment_orders
+       SET status = 'paid', razorpay_payment_id = $1, webhook_received_at = now()
+       WHERE razorpay_order_id = $2`,
+      [razorpay_payment_id, razorpay_order_id]
+    );
+
+    // Mark all photo_purchases for this order as paid
+    await db.query(
+      `UPDATE photo_purchases
+       SET status = 'paid', razorpay_payment_id = $1, purchased_at = now()
+       WHERE razorpay_order_id = $2`,
+      [razorpay_payment_id, razorpay_order_id]
+    );
+
+    console.log(`[payments/verify] Payment verified: ${razorpay_payment_id} | Order: ${razorpay_order_id} | ${order.photo_count} photos | ₹${order.total_amount}`);
+
+    // Fire notification email non-blocking
+    sendPaymentNotificationEmail({
+      eventName:        order.event_name,
+      managerName:      order.manager_name  || 'Manager',
+      managerEmail:     order.manager_email || null,
+      clientName:       order.client_name   || 'Client',
+      photoCount:       order.photo_count,
+      pricePerPhoto:    parseFloat(order.price_per_photo),
+      totalAmount:      parseFloat(order.total_amount),
+      razorpayOrderId:  razorpay_order_id,
+      razorpayPaymentId: razorpay_payment_id,
+      paidAt:           new Date().toISOString(),
+    }).catch(err => console.error('[payments/verify] Email send failed:', err.message));
+
+    return res.json({ verified: true, alreadyPaid: false });
+  } catch (err) {
+    console.error('[payments/verify] Error:', err.message);
+    return res.status(500).json({ error: 'Verification processing error' });
   }
 });
 
@@ -301,6 +400,44 @@ router.get('/my-purchases', requireUser, async (req, res) => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// GET /payments/event-paid-photos/:eventId
+// Manager: returns all paid photo IDs for an event (lightweight — for badge overlay).
+// ─────────────────────────────────────────────────────────────────────────────
+router.get('/event-paid-photos/:eventId', requireManager, validateUuid('eventId'), async (req, res) => {
+  const { eventId } = req.params;
+  const managerId   = req.user.userId;
+  try {
+    if (req.userRole !== 'admin') {
+      const access = await db.query(
+        'SELECT 1 FROM event_access WHERE user_id = $1 AND event_id = $2',
+        [managerId, eventId]
+      );
+      if (!access.rows.length) return res.status(403).json({ error: 'No access to this event' });
+    }
+    const [paidPhotos, soldCount] = await Promise.all([
+      db.query(
+        `SELECT DISTINCT photo_id FROM photo_purchases
+         WHERE event_id = $1 AND status = 'paid'`,
+        [eventId]
+      ),
+      db.query(
+        `SELECT COALESCE(SUM(photo_count),0) AS photos_sold
+         FROM payment_orders
+         WHERE event_id = $1 AND status = 'paid'`,
+        [eventId]
+      ),
+    ]);
+    res.json({
+      paidPhotoIds:    paidPhotos.rows.map(r => r.photo_id),
+      photosSoldCount: parseInt(soldCount.rows[0].photos_sold, 10),
+    });
+  } catch (err) {
+    console.error('[payments] event-paid-photos error:', err.message);
+    res.status(500).json({ error: 'Failed to load paid photos' });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // GET /payments/event-revenue/:eventId
 // Manager dashboard: summary + order list + purchased photo IDs for badge overlay.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -328,12 +465,12 @@ router.get('/event-revenue/:eventId', requireManager, validateUuid('eventId'), a
     );
     const summary = summaryResult.rows[0];
 
-    // Order list
+    // Order list — includes photo_ids for thumbnail rendering in manager UI
     const ordersResult = await db.query(
       `SELECT po.id, po.razorpay_order_id, po.razorpay_payment_id,
               po.photo_count, po.price_per_photo, po.total_amount,
               po.status, po.settled_with_manager, po.settlement_txn_id,
-              po.created_at, po.webhook_received_at,
+              po.created_at, po.webhook_received_at, po.photo_ids,
               u.display_name AS client_name, u.email AS client_email
        FROM payment_orders po
        JOIN users u ON u.id = po.client_id
@@ -378,9 +515,13 @@ router.get('/admin/all', async (req, res) => {
   const { eventId, managerId, from, to, settled, limit = '100', offset = '0' } = req.query;
 
   try {
-    let where = ['po.status = \'paid\''];
+    let where = [];
     const params = [];
     let p = 1;
+
+    // Allow filtering by status (default: show all — admin needs to see created/failed too)
+    const statusFilter = req.query.status; // 'paid' | 'created' | 'failed' — optional
+    if (statusFilter) { where.push(`po.status = $${p++}`); params.push(statusFilter); }
 
     if (eventId)   { where.push(`po.event_id = $${p++}`);   params.push(eventId); }
     if (managerId) { where.push(`e.owner_id = $${p++}`);    params.push(managerId); }
@@ -391,7 +532,13 @@ router.get('/admin/all', async (req, res) => {
 
     const whereClause = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
-    // Summary totals
+    // Summary totals — count only paid orders for financial figures
+    const paidWhere = where.filter(c => !c.includes('po.status'))
+      .concat(["po.status = 'paid'"]).join(' AND ');
+    const paidParams = params.filter((_, i) => {
+      // Remove the status param if it was added — we force 'paid' for summary
+      return !statusFilter || i !== 0;
+    });
     const totalResult = await db.query(
       `SELECT
          COALESCE(SUM(po.total_amount), 0) AS grand_total,
@@ -400,8 +547,8 @@ router.get('/admin/all', async (req, res) => {
          COALESCE(SUM(CASE WHEN NOT po.settled_with_manager THEN po.total_amount ELSE 0 END), 0) AS pending_payout
        FROM payment_orders po
        JOIN events e ON e.id = po.event_id
-       ${whereClause}`,
-      params
+       ${paidWhere ? 'WHERE ' + paidWhere : ''}`,
+      paidParams
     );
 
     const ordersResult = await db.query(
@@ -409,7 +556,7 @@ router.get('/admin/all', async (req, res) => {
          po.id, po.razorpay_order_id, po.razorpay_payment_id,
          po.photo_count, po.price_per_photo, po.total_amount, po.currency,
          po.status, po.settled_with_manager, po.settlement_txn_id,
-         po.settled_at, po.created_at, po.webhook_received_at,
+         po.settled_at, po.created_at, po.webhook_received_at, po.photo_ids,
          e.name AS event_name, e.id AS event_id,
          um.display_name AS manager_name, um.email AS manager_email, um.id AS manager_id,
          uc.display_name AS client_name, uc.email AS client_email

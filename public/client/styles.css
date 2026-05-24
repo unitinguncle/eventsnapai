@@ -32,7 +32,7 @@ main{flex:1;max-width:960px;width:100%;margin:0 auto;padding:1.5rem 1.25rem 4rem
 .event-card:hover{border-color:var(--accent);box-shadow:0 0 0 2px rgba(76,175,227,.15)}
 .event-name{font-weight:600;font-size:15px;margin-bottom:3px}
 .event-meta{font-size:12px;color:var(--muted)}
-.stats-row{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:1.25rem}
+.stats-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(90px,1fr));gap:10px;margin-bottom:1.25rem}
 .stat-card{background:var(--bg);border-radius:var(--r);padding:.9rem 1rem;text-align:center}
 .stat-value{font-size:22px;font-weight:700;color:var(--accent)}
 .stat-label{font-size:12px;color:var(--muted);margin-top:2px}
@@ -99,7 +99,7 @@ main{flex:1;max-width:960px;width:100%;margin:0 auto;padding:1.5rem 1.25rem 4rem
 .access-overlay.visible{display:flex}
 .access-overlay h2{color:#fff;font-size:20px;font-weight:700}
 .access-overlay p{color:rgba(255,255,255,.7);font-size:14px;max-width:340px}
-@media(max-width:600px){main{padding:1rem .75rem 3rem}.stats-row{grid-template-columns:repeat(3,1fr)}.stat-value{font-size:18px}.photo-grid{grid-template-columns:repeat(auto-fill,minmax(100px,1fr))}}
+@media(max-width:600px){main{padding:1rem .75rem 3rem}.stats-row{grid-template-columns:repeat(auto-fit,minmax(80px,1fr))}.stat-value{font-size:18px}.photo-grid{grid-template-columns:repeat(auto-fill,minmax(100px,1fr))}}
 /* Lightbox image wrapper + async loading spinner */
 .lb-img-wrap{position:relative;display:flex;align-items:center;justify-content:center;max-width:calc(100% - 100px);max-height:75vh}
 .lb-img-wrap img{max-width:100%;max-height:75vh;border-radius:var(--r);object-fit:contain;user-select:none;-webkit-user-drag:none;transition:opacity .3s ease}
@@ -123,6 +123,12 @@ main{flex:1;max-width:960px;width:100%;margin:0 auto;padding:1.5rem 1.25rem 4rem
 .paid-badge{position:absolute;top:5px;left:5px;background:linear-gradient(135deg,#16a34a,#15803d);color:#fff;font-size:10px;font-weight:700;padding:2px 7px;border-radius:20px;letter-spacing:.3px;pointer-events:none;z-index:3;box-shadow:0 1px 6px rgba(22,163,74,.4)}
 
 /* ── Buy Now Modal ────────────────────────────────────────────────── */
+/* Backdrop overlay — hidden by default, shown when .open is added */
+.modal-bd{display:none;position:fixed;inset:0;z-index:9999;align-items:center;justify-content:center;background:rgba(0,0,0,.65);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);padding:1rem}
+.modal-bd.open{display:flex}
+@keyframes modalIn{from{opacity:0;transform:scale(.88) translateY(16px)}to{opacity:1;transform:none}}
+/* Inner modal card */
+.modal{background:var(--surface);border:.5px solid var(--border-s);border-radius:20px;width:100%;box-shadow:0 24px 64px rgba(0,0,0,.45);animation:modalIn .25s cubic-bezier(.34,1.56,.64,1) both}
 .buy-modal{max-width:380px;padding:0;overflow:hidden;border-radius:20px}
 .buy-modal-header{background:linear-gradient(135deg,#1a1a2e 0%,#16213e 100%);padding:1.75rem 1.5rem 1.25rem;text-align:center}
 .buy-modal-icon{font-size:40px;display:block;margin-bottom:.5rem}
@@ -138,5 +144,26 @@ main{flex:1;max-width:960px;width:100%;margin:0 auto;padding:1.5rem 1.25rem 4rem
 .buy-pay-btn:hover{opacity:.9}
 .buy-pay-btn:disabled{opacity:.55;cursor:not-allowed}
 .buy-modal-footer{font-size:11px;color:var(--hint);text-align:center;padding:.75rem 1.5rem 1.25rem;border-top:.5px solid var(--border)}
+
+/* ── Multi-select mode ───────────────────────────────────────────── */
+.photo-selected{outline:3px solid #4CAFE3;outline-offset:-3px;border-radius:10px}
+.photo-selected img{opacity:.85}
+.photo-select-check{
+  position:absolute;top:7px;right:7px;width:22px;height:22px;
+  border-radius:50%;border:2.5px solid rgba(255,255,255,.7);
+  background:rgba(30,30,46,.5);z-index:4;pointer-events:none;
+  display:flex;align-items:center;justify-content:center;
+}
+.photo-select-check.checked{
+  background:#4CAFE3;border-color:#4CAFE3;
+}
+.photo-select-check.checked::after{
+  content:'✓';color:#fff;font-size:12px;font-weight:700;line-height:1;
+}
+#multi-select-bar{
+  animation:multiBarIn .22s cubic-bezier(.34,1.56,.64,1) both;
+}
+@keyframes multiBarIn{from{opacity:0;transform:translateX(-50%) translateY(16px)}to{opacity:1;transform:translateX(-50%) translateY(0)}}
+
 
 

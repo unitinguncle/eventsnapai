@@ -4,6 +4,9 @@ let allPhotos = [], favSet = new Set(), currentLbUrl = null, currentLbPhotoId = 
 let syncInterval = null;
 let videoStream = null;
 let currentClientQRUrl = '';
+// Multi-select state
+let selectMode = false;
+let selectedPhotoIds = new Set();
 // Premium feature flags (refreshed from /auth/me per event open)
 let cliFeatureAlbum = false;
 let cliAlbumSet = new Set();
@@ -82,7 +85,14 @@ async function apiFetch(path, opts={}){
       throw new Error('SESSION_EXPIRED');
     }
     // Re-wrap so callers can still .json()
-    return new Response(JSON.stringify(body), { status: r.status, headers: r.headers });
+    // NOTE: We deliberately use a static Content-Type header here instead of
+    // forwarding r.headers directly. Passing a live fetch Headers object to the
+    // Response constructor fails on mobile Safari and some Android WebViews,
+    // causing r.json() in the caller to throw a parse error silently.
+    return new Response(JSON.stringify(body), {
+      status: r.status,
+      headers: { 'Content-Type': 'application/json' },
+    });
   }
   return r;
 }
@@ -227,12 +237,16 @@ function switchTab(tab){
     if(el) el.style.display=t===tab?'block':'none';
   });
   if(tab==='favorites') { renderFavorites(); if(currentEvent) syncFavorites(); }
-  if(tab==='library' && currentEvent) { syncFavorites(); syncCliAlbum(); }
+  if(tab==='library' && currentEvent) { syncCliAlbum(); } // no immediate syncFavorites — avoids race after toggle
   if(tab==='album' && currentEvent) refreshCliUserFlags().then(loadCliAlbum); // re-check flag before gate
   if(tab==='share') loadClientQR();
 }
 
 // ── Favorites ──
+// Guards syncFavorites from overwriting optimistic UI for 15s after a toggle
+let _favSyncPaused = false;
+let _favSyncPauseTimer = null;
+
 async function loadFavorites(){
   favSet.clear();
   if(!currentEvent) return;
@@ -247,42 +261,53 @@ async function loadFavorites(){
 async function toggleFav(photoId, e){
   if(e) e.stopPropagation();
   if(!currentEvent) return;
-  const isFav=favSet.has(photoId);
-  const btns=document.querySelectorAll(`[data-fav-id="${photoId}"]`);
+  const isFav = favSet.has(photoId);
+  const willBeFav = !isFav;
+
+  // Optimistic UI — flip all buttons immediately
+  const btns = document.querySelectorAll(`[data-fav-id="${photoId}"]`);
   btns.forEach(btn => {
     btn.classList.add('pop-anim');
-    setTimeout(()=>btn.classList.remove('pop-anim'), 300);
-    btn.classList.toggle('active', !isFav);
-    btn.textContent = !isFav ? '♥' : '♡';
+    setTimeout(() => btn.classList.remove('pop-anim'), 300);
+    btn.classList.toggle('active', willBeFav);
+    btn.textContent = willBeFav ? '♥' : '♡';
   });
+  // Update local state immediately
+  if (willBeFav) favSet.add(photoId); else favSet.delete(photoId);
+  document.getElementById('stat-favs').textContent = favSet.size;
+
+  // Pause the background sync poll for 15s so it can't revert our optimistic state
+  _favSyncPaused = true;
+  clearTimeout(_favSyncPauseTimer);
+  _favSyncPauseTimer = setTimeout(() => { _favSyncPaused = false; }, 15000);
 
   try{
     if(isFav){
-      await apiFetch(`/favorites/${currentEvent.id}/${photoId}`,{method:'DELETE'});
-      favSet.delete(photoId);
+      await apiFetch(`/favorites/${currentEvent.id}/${photoId}`, {method:'DELETE'});
     } else {
-      await apiFetch(`/favorites/${currentEvent.id}/${photoId}`,{method:'POST'});
-      favSet.add(photoId);
+      const r = await apiFetch(`/favorites/${currentEvent.id}/${photoId}`, {method:'POST'});
+      if(!r.ok){ const d=await r.json().catch(()=>({})); showBanner(d.error||'Failed to update favorite','err'); throw new Error(); }
     }
-    document.getElementById('stat-favs').textContent=favSet.size;
-    if (document.querySelector('.tab.active')?.dataset.tab === 'favorites') {
-      setTimeout(() => {
-        if (!favSet.has(photoId) && document.querySelector('.tab.active')?.dataset.tab === 'favorites') {
-          renderFavorites();
-        }
-      }, 4000);
+    // Refresh favourites tab if open and we unfaved a photo
+    if (!willBeFav && document.querySelector('.tab.active')?.dataset.tab === 'favorites') {
+      renderFavorites();
     }
-  }catch(e){
+  } catch(e) {
+    // Rollback on failure
+    if(willBeFav) favSet.delete(photoId); else favSet.add(photoId);
+    document.getElementById('stat-favs').textContent = favSet.size;
     btns.forEach(btn => {
       btn.classList.toggle('active', isFav);
       btn.textContent = isFav ? '♥' : '♡';
     });
-    console.error('Toggle fav error',e);
+    if (!['ACCESS_REVOKED','SESSION_EXPIRED'].includes(e.message)) showBanner('Failed to update favorite', 'err');
   }
 }
 
 async function syncFavorites() {
   if(!currentEvent) return;
+  // Don't overwrite state immediately after a user toggle (race-condition guard)
+  if (_favSyncPaused) return;
   try {
     const r = await apiFetch(`/favorites/${currentEvent.id}`);
     if(!r.ok) return;
@@ -337,69 +362,287 @@ function _applyLbFavBtn(isFav){
 }
 
 // ── Library rendering ──
+
 function renderLibrary(photos){
   const lib=document.getElementById('photo-library');
   if(!photos.length){ lib.innerHTML='<div class="empty"><div class="empty-icon">📷</div><div class="empty-title">No photos yet</div></div>'; return; }
   const arr = photos;
   const isPaidMode = currentEvent?.allow_paid_download === true;
-  lib.innerHTML=`<div class="photo-grid">${arr.map((p,i)=>`
-    <div class="photo-thumb" onclick="openLb('${p.thumbUrl.replace(/'/g,"\\'")}',null,'${p.id}',cliOpenArr,${i})">
+  const canSelect  = cliAllowDownload || isPaidMode;
+
+  // Library header with Select toggle
+  const headerHtml = canSelect ? `
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:.75rem">
+      <span style="font-size:13px;color:var(--muted)">${arr.length} photo${arr.length!==1?'s':''}</span>
+      <button id="lib-select-btn" class="btn btn-sm ${selectMode?'btn-primary':''}" onclick="toggleSelectMode()">
+        ${selectMode ? '✕ Cancel' : '☑ Select'}
+      </button>
+    </div>` : '';
+
+  lib.innerHTML = headerHtml + `<div class="photo-grid">${arr.map((p,i)=>`
+    <div class="photo-thumb ${selectMode && selectedPhotoIds.has(p.id) ? 'photo-selected' : ''}" 
+      onclick="${selectMode ? `togglePhotoSelect('${p.id}')` : `openLb('${p.thumbUrl.replace(/'/g,"\\'")}'.replace(/\\\\/g,''), null,'${p.id}',cliOpenArr,${i})`}">
       <img src="${p.thumbUrl}" loading="lazy" onerror="this.parentElement.style.display='none'">
-      <button class="fav-btn ${favSet.has(p.id)?'active':''}" data-fav-id="${p.id}" onclick="toggleFav('${p.id}',event)">${favSet.has(p.id)?'♥':'♡'}</button>
-      ${cliFeatureAlbum?`<button class="fav-btn ${cliAlbumSet.has(p.id)?'active':''}" data-album-id="${p.id}" onclick="event.stopPropagation();toggleCliAlbum('${p.id}')" style="right:36px;background:rgba(217,119,6,0.85)" title="${cliAlbumSet.has(p.id)?'Remove from album':'Add to album'}">${cliAlbumSet.has(p.id)?'📚':'📖'}</button>`:''}
+      ${selectMode ? `<div class="photo-select-check ${selectedPhotoIds.has(p.id) ? 'checked' : ''}"></div>` : ''}
+      <button class="fav-btn ${favSet.has(p.id)?'active':''}" data-fav-id="${p.id}"
+        onclick="event.stopPropagation();${selectMode ? `togglePhotoSelect('${p.id}')` : `toggleFav('${p.id}',event)`}"
+        style="${selectMode ? 'opacity:.5' : ''}">${favSet.has(p.id)?'♥':'♡'}</button>
+      ${cliFeatureAlbum ? `<button class="fav-btn ${cliAlbumSet.has(p.id)?'active':''}" data-album-id="${p.id}"
+        onclick="event.stopPropagation();${selectMode ? `togglePhotoSelect('${p.id}')` : `toggleCliAlbum('${p.id}')`}"
+        style="right:36px;background:${cliAlbumSet.has(p.id)?'rgba(217,119,6,0.85)':'rgba(30,30,46,0.75)'}${selectMode?';opacity:.5':''}"
+        title="${cliAlbumSet.has(p.id)?'Remove from album':'Add to album'}">${cliAlbumSet.has(p.id)?'📚':'📖'}</button>` : ''}
       ${isPaidMode && paidPhotoSet.has(p.id) ? '<span class="paid-badge">₹ Paid</span>' : ''}
     </div>
   `).join('')}</div>`;
   window.cliOpenArr = arr;
+  _updateMultiSelectBar();
 }
 
+function toggleSelectMode() {
+  selectMode = !selectMode;
+  selectedPhotoIds.clear();
+  renderLibrary(allPhotos);
+}
+
+function togglePhotoSelect(photoId) {
+  if (selectedPhotoIds.has(photoId)) selectedPhotoIds.delete(photoId);
+  else selectedPhotoIds.add(photoId);
+  // Update just this thumb without full re-render for performance
+  document.querySelectorAll('.photo-thumb').forEach(el => {
+    const onclick = el.getAttribute('onclick') || '';
+    if (onclick.includes(photoId)) {
+      el.classList.toggle('photo-selected', selectedPhotoIds.has(photoId));
+      const chk = el.querySelector('.photo-select-check');
+      if (chk) chk.classList.toggle('checked', selectedPhotoIds.has(photoId));
+    }
+  });
+  _updateMultiSelectBar();
+}
+
+function _updateMultiSelectBar() {
+  let bar = document.getElementById('multi-select-bar');
+  if (!selectMode || selectedPhotoIds.size === 0) {
+    if (bar) bar.style.display = 'none';
+    return;
+  }
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'multi-select-bar';
+    bar.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:900;display:flex;align-items:center;gap:10px;background:var(--surface);border:1px solid var(--border);border-radius:50px;padding:10px 20px;box-shadow:0 8px 32px rgba(0,0,0,.4);backdrop-filter:blur(12px);';
+    document.body.appendChild(bar);
+  }
+  const n = selectedPhotoIds.size;
+  const isPaidMode = currentEvent?.allow_paid_download === true;
+  const pricePerPhoto = parseFloat(currentEvent?.price_per_photo || 0);
+  // In paid mode: only charge for photos not already paid
+  const chargeableIds = [...selectedPhotoIds].filter(id => !paidPhotoSet.has(id));
+  const alreadyPaidIds = [...selectedPhotoIds].filter(id => paidPhotoSet.has(id));
+  const total = chargeableIds.length * pricePerPhoto;
+
+  if (isPaidMode) {
+    const hasChargeable = chargeableIds.length > 0;
+    const hasPaid = alreadyPaidIds.length > 0;
+    let label = '';
+    if (hasChargeable && hasPaid) {
+      label = `💳 Pay ₹${total.toFixed(0)} + Download ${n} photos (${alreadyPaidIds.length} already paid)`;
+    } else if (hasChargeable) {
+      label = `💳 Pay ₹${total.toFixed(0)} & Download ${n} photo${n!==1?'s':''}`;
+    } else {
+      label = `⬇ Download ${n} paid photo${n!==1?'s':''}` ;
+    }
+    bar.innerHTML = `
+      <span style="font-size:13px;color:var(--muted)">${n} selected</span>
+      <button class="btn btn-primary" style="border-radius:50px" onclick="_multiSelectAction()"><span>${label}</span></button>
+      <button class="btn btn-sm" style="border-radius:50px" onclick="toggleSelectMode()">Cancel</button>`;
+  } else {
+    bar.innerHTML = `
+      <span style="font-size:13px;color:var(--muted)">${n} selected</span>
+      <button class="btn btn-primary" style="border-radius:50px" onclick="_multiSelectAction()">⬇ Download ${n} photo${n!==1?'s':''}</button>
+      <button class="btn btn-sm" style="border-radius:50px" onclick="toggleSelectMode()">Cancel</button>`;
+  }
+  bar.style.display = 'flex';
+}
+
+async function _multiSelectAction() {
+  if (!currentEvent) return;
+  const ids = [...selectedPhotoIds];
+  if (!ids.length) return;
+  const isPaidMode = currentEvent.allow_paid_download === true;
+
+  if (isPaidMode) {
+    const chargeableIds = ids.filter(id => !paidPhotoSet.has(id));
+    const alreadyPaidIds = ids.filter(id => paidPhotoSet.has(id));
+    if (!chargeableIds.length) {
+      // All already paid — just download them
+      showBanner(`Downloading ${ids.length} photo${ids.length!==1?'s':''}…`);
+      toggleSelectMode();
+      for (let i = 0; i < ids.length; i++) {
+        const url = await _getDownloadUrl(ids[i]);
+        if (url && url !== 'PURCHASE_REQUIRED') await downloadUrl(url, `photo-${i+1}.jpg`);
+        await new Promise(r => setTimeout(r, 350));
+      }
+      return;
+    }
+    // Open the buy modal with chargeable IDs; store all IDs so we download everything after payment
+    window._multiSelectPendingDownloadIds = ids; // remember full list for post-payment download
+    openBuyNowModal(chargeableIds);
+  } else {
+    // Free mode — download all selected
+    if (!cliAllowDownload) { showDownloadBlockedModal(); return; }
+    showBanner(`Downloading ${ids.length} photo${ids.length!==1?'s':''}…`);
+    toggleSelectMode();
+    for (let i = 0; i < ids.length; i++) {
+      const url = await _getDownloadUrl(ids[i]);
+      if (url) await downloadUrl(url, `photo-${i+1}.jpg`);
+      await new Promise(r => setTimeout(r, 350));
+    }
+  }
+}
+
+// ── Fav Select Mode ──────────────────────────────────────────────
+let favSelectMode = false;
+let selectedFavIds = new Set();
+
+function toggleFavSelectMode() {
+  favSelectMode = !favSelectMode;
+  selectedFavIds.clear();
+  const btn = document.getElementById('fav-select-btn');
+  if (btn) { btn.textContent = favSelectMode ? '✕ Cancel' : '☑ Select'; btn.classList.toggle('btn-primary', favSelectMode); }
+  renderFavorites();
+}
+
+function toggleFavPhotoSelect(photoId) {
+  if (selectedFavIds.has(photoId)) selectedFavIds.delete(photoId);
+  else selectedFavIds.add(photoId);
+  document.querySelectorAll(`#fav-library .photo-thumb`).forEach(el => {
+    if ((el.getAttribute('onclick')||'').includes(photoId)) {
+      el.classList.toggle('photo-selected', selectedFavIds.has(photoId));
+      const chk = el.querySelector('.photo-select-check');
+      if (chk) chk.classList.toggle('checked', selectedFavIds.has(photoId));
+    }
+  });
+  _updateFavSelectBar();
+}
+
+function _updateFavSelectBar() {
+  let bar = document.getElementById('fav-select-bar');
+  if (!favSelectMode || selectedFavIds.size === 0) { if (bar) bar.style.display = 'none'; return; }
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'fav-select-bar';
+    bar.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:900;display:flex;align-items:center;gap:10px;background:var(--surface);border:1px solid var(--border);border-radius:50px;padding:10px 20px;box-shadow:0 8px 32px rgba(0,0,0,.4);backdrop-filter:blur(12px);';
+    document.body.appendChild(bar);
+  }
+  const n = selectedFavIds.size;
+  const ids = [...selectedFavIds];
+  const isPaidMode = currentEvent?.allow_paid_download === true;
+  const pricePerPhoto = parseFloat(currentEvent?.price_per_photo || 0);
+  const chargeableIds = ids.filter(id => !paidPhotoSet.has(id));
+  const alreadyPaidIds = ids.filter(id => paidPhotoSet.has(id));
+  const total = chargeableIds.length * pricePerPhoto;
+  if (isPaidMode) {
+    const hasChargeable = chargeableIds.length > 0;
+    const hasPaid = alreadyPaidIds.length > 0;
+    let label = hasChargeable && hasPaid
+      ? `💳 Pay ₹${total.toFixed(0)} + Download ${n} (${alreadyPaidIds.length} paid)`
+      : hasChargeable ? `💳 Pay ₹${total.toFixed(0)} & Download ${n}`
+      : `⬇ Download ${n} paid`;
+    bar.innerHTML = `<span style="font-size:13px;color:var(--muted)">${n} selected</span>
+      <button class="btn btn-primary" style="border-radius:50px" onclick="_favSelectAction()">${label}</button>
+      <button class="btn btn-sm" style="border-radius:50px" onclick="toggleFavSelectMode()">Cancel</button>`;
+  } else {
+    bar.innerHTML = `<span style="font-size:13px;color:var(--muted)">${n} selected</span>
+      <button class="btn btn-primary" style="border-radius:50px" onclick="_favSelectAction()">⬇ Download ${n}</button>
+      <button class="btn btn-sm" style="border-radius:50px" onclick="toggleFavSelectMode()">Cancel</button>`;
+  }
+  bar.style.display = 'flex';
+}
+
+async function _favSelectAction() {
+  const ids = [...selectedFavIds];
+  if (!ids.length) return;
+  const isPaidMode = currentEvent?.allow_paid_download === true;
+  if (isPaidMode) {
+    const chargeableIds = ids.filter(id => !paidPhotoSet.has(id));
+    if (!chargeableIds.length) {
+      toggleFavSelectMode();
+      showBanner(`Downloading ${ids.length} photo…`);
+      for (let i=0;i<ids.length;i++) { const u=await _getDownloadUrl(ids[i]); if(u&&u!=='PURCHASE_REQUIRED') await downloadUrl(u,`photo-${i+1}.jpg`); await new Promise(r=>setTimeout(r,350)); }
+      return;
+    }
+    window._multiSelectPendingDownloadIds = ids;
+    openBuyNowModal(chargeableIds);
+  } else {
+    if (!cliAllowDownload) { showDownloadBlockedModal(); return; }
+    toggleFavSelectMode();
+    showBanner(`Downloading ${ids.length} photo…`);
+    for (let i=0;i<ids.length;i++) { const u=await _getDownloadUrl(ids[i]); if(u) await downloadUrl(u,`photo-${i+1}.jpg`); await new Promise(r=>setTimeout(r,350)); }
+  }
+}
 
 async function renderFavorites(){
   const lib=document.getElementById('fav-library');
   const countEl=document.getElementById('fav-count');
   const dlBtn=document.getElementById('dl-all-favs');
+  const selBtn=document.getElementById('fav-select-btn');
 
   if(favSet.size===0){
     lib.innerHTML='<div class="empty"><div class="empty-icon">♡</div><div class="empty-title">No favorites yet</div><div style="font-size:13px;color:var(--muted);margin-top:.5rem">Tap the heart on any photo to add it to your favorites.</div></div>';
     countEl.textContent='';
-    dlBtn.style.display='none';
+    if(dlBtn) dlBtn.style.display='none';
+    if(selBtn) selBtn.style.display='none';
+    favSelectMode=false; selectedFavIds.clear();
     return;
   }
 
+  const isPaidMode = currentEvent?.allow_paid_download === true;
+  const canSelect  = cliAllowDownload || isPaidMode;
   countEl.textContent=`${favSet.size} favorite${favSet.size!==1?'s':''}`;
-  // Show Download All only in free mode (paid = per-photo basis via lightbox)
-  dlBtn.style.display = cliAllowDownload ? 'inline-flex' : 'none';
+  if(dlBtn) dlBtn.style.display = cliAllowDownload ? 'inline-flex' : 'none';
+  if(selBtn) selBtn.style.display = canSelect ? 'inline-flex' : 'none';
+  if(selBtn) selBtn.textContent = favSelectMode ? '✕ Cancel' : '☑ Select';
+  if(selBtn) selBtn.classList.toggle('btn-primary', favSelectMode);
 
-
-  // Filter from allPhotos
   const favPhotos = allPhotos.filter(p => favSet.has(p.id));
   window.cliFavArr = favPhotos;
   lib.innerHTML=`<div class="photo-grid">${favPhotos.map((p,i)=>`
-    <div class="photo-thumb" onclick="openLb('${p.thumbUrl.replace(/'/g,"\\'")}',null,'${p.id}',cliFavArr,${i})">
+    <div class="photo-thumb ${favSelectMode && selectedFavIds.has(p.id) ? 'photo-selected' : ''}"
+      onclick="${favSelectMode ? `toggleFavPhotoSelect('${p.id}')` : `openLb('${p.thumbUrl.replace(/'/g,"\\'")}'.replace(/\\\\/g,''),null,'${p.id}',cliFavArr,${i})`}">
       <img src="${p.thumbUrl}" loading="lazy" onerror="this.parentElement.style.display='none'">
-      <button class="fav-btn active" data-fav-id="${p.id}" onclick="toggleFav('${p.id}',event)">♥</button>
+      ${favSelectMode ? `<div class="photo-select-check ${selectedFavIds.has(p.id)?'checked':''}"></div>` : ''}
+      <button class="fav-btn active" data-fav-id="${p.id}"
+        onclick="event.stopPropagation();${favSelectMode ? `toggleFavPhotoSelect('${p.id}')` : `toggleFav('${p.id}',event)`}"
+        style="${favSelectMode?'opacity:.5':''}">&#9829;</button>
+      ${isPaidMode && paidPhotoSet.has(p.id) ? '<span class="paid-badge">₹ Paid</span>' : ''}
     </div>
   `).join('')}</div>`;
+  _updateFavSelectBar();
 }
 
 async function downloadAllFavs(){
-  if (!cliAllowDownload) {
-    if (currentEvent?.allow_paid_download) {
-      showBanner('In paid mode, open each photo and tap Buy & Download', 'ok');
-    } else {
-      showDownloadBlockedModal();
-    }
-    return;
-  }
+  if (!cliAllowDownload) { showDownloadBlockedModal(); return; }
   const favPhotos=allPhotos.filter(p=>favSet.has(p.id));
+  showBanner(`Downloading ${favPhotos.length} favorite${favPhotos.length!==1?'s':''}…`);
   for(let i=0;i<favPhotos.length;i++){
-    // Fetch on-demand download URL for each photo
     const url = await _getDownloadUrl(favPhotos[i].id);
-    if (!url) continue;
+    if (!url || url==='PURCHASE_REQUIRED') continue;
     await downloadUrl(url, `favorite-${i+1}.jpg`);
     await new Promise(r=>setTimeout(r,400));
   }
 }
+
+async function downloadAllPaidPhotos(){
+  if (!currentEvent?.allow_paid_download) return;
+  const ids = [...paidPhotoSet];
+  if (!ids.length) { showBanner('No purchased photos yet', 'ok'); return; }
+  showBanner(`Downloading ${ids.length} purchased photo${ids.length!==1?'s':''}…`);
+  for(let i=0;i<ids.length;i++){
+    const url = await _getDownloadUrl(ids[i]);
+    if (url && url!=='PURCHASE_REQUIRED') await downloadUrl(url, `paid-${i+1}.jpg`);
+    await new Promise(r=>setTimeout(r,400));
+  }
+}
+
 
 // ── Download Permission Helpers ──
 
@@ -445,17 +688,23 @@ function _canShowDownload() {
  */
 function _applyDownloadPermissionUI() {
   const show = _canShowDownload();
-  const dlAllFavsBtn = document.getElementById('dl-all-favs');
-  const dlAlbumBtn = document.getElementById('dl-cli-album');
-  const lbDlBtn = document.getElementById('lb-download-btn');
-  // Update button label for paid mode
+  const isPaidMode = currentEvent?.allow_paid_download === true;
+  const dlAllFavsBtn  = document.getElementById('dl-all-favs');
+  const dlAlbumBtn    = document.getElementById('dl-cli-album');
+  const lbDlBtn       = document.getElementById('lb-download-btn');
+  const favSelBtn     = document.getElementById('fav-select-btn');
+  const albumSelBtn   = document.getElementById('album-select-btn');
+
   if (lbDlBtn) {
     lbDlBtn.style.display = show ? 'inline-flex' : 'none';
-    lbDlBtn.textContent = currentEvent?.allow_paid_download ? '💳 Buy / Download' : '⬇ Download';
+    lbDlBtn.textContent = isPaidMode ? '💳 Buy / Download' : '⬇ Download';
   }
-  // Bulk download buttons only shown in free mode (paid = per-photo only)
+  // Download All: show in free mode for fav/album (in paid mode, use select for bulk)
   if (dlAllFavsBtn) dlAllFavsBtn.style.display = cliAllowDownload ? 'inline-flex' : 'none';
-  if (dlAlbumBtn) dlAlbumBtn.style.display = cliAllowDownload ? 'inline-flex' : 'none';
+  if (dlAlbumBtn)   dlAlbumBtn.style.display   = cliAllowDownload ? 'inline-flex' : 'none';
+  // Select button: show whenever download or paid mode is active
+  if (favSelBtn)   favSelBtn.style.display   = show ? 'inline-flex' : 'none';
+  if (albumSelBtn) albumSelBtn.style.display = show ? 'inline-flex' : 'none';
 }
 
 /**
@@ -486,6 +735,13 @@ async function loadPaidPurchases() {
     if (!r.ok) return;
     const { paidPhotoIds } = await r.json();
     paidPhotoSet = new Set(paidPhotoIds);
+    // Update Purchased stat card
+    const card = document.getElementById('stat-paid-card');
+    const countEl = document.getElementById('stat-paid-count');
+    const dlBtn = document.getElementById('dl-all-paid-btn');
+    if (card) card.style.display = '';
+    if (countEl) countEl.textContent = paidPhotoSet.size;
+    if (dlBtn) dlBtn.style.display = paidPhotoSet.size > 0 ? 'inline-block' : 'none';
   } catch {}
 }
 
@@ -506,12 +762,10 @@ function openLb(thumbUrl, fullUrl, photoId, photosArr, index){
   lbIndex  = (index !== undefined) ? index : -1;
   currentLbPhotoId = photoId;
 
-  // Download button visibility — show if free download OR paid mode active
   const dlBtn = document.getElementById('lb-download-btn');
   if (dlBtn) {
     const show = _canShowDownload();
     dlBtn.style.display = show ? 'inline-flex' : 'none';
-    // Update label per-photo: show paid state if this photo is already purchased
     if (currentEvent?.allow_paid_download) {
       dlBtn.textContent = paidPhotoSet.has(photoId) ? '⬇ Download' : '💳 Buy & Download';
     } else {
@@ -521,11 +775,31 @@ function openLb(thumbUrl, fullUrl, photoId, photosArr, index){
 
   document.getElementById('lb').classList.add('open');
   document.getElementById('lb-fav-btn').style.display = 'inline-flex';
+  updateLbAlbumBtn();
   updateLbFavBtn();
   updateLbNav();
-
   _lbShowPhoto(photoId, thumbUrl);
 }
+
+/** Toggles current lightbox photo in/out of album. */
+async function toggleLbAlbum() {
+  if (!currentLbPhotoId || !currentEvent || !cliFeatureAlbum) return;
+  await toggleCliAlbum(currentLbPhotoId);
+  updateLbAlbumBtn();
+}
+
+/** Updates the album button state in the lightbox. */
+function updateLbAlbumBtn() {
+  const btn = document.getElementById('lb-album-btn');
+  if (!btn) return;
+  if (!cliFeatureAlbum || !currentLbPhotoId) { btn.style.display = 'none'; return; }
+  btn.style.display = 'inline-flex';
+  const inAlbum = cliAlbumSet.has(currentLbPhotoId);
+  btn.textContent  = inAlbum ? '📚 In Album' : '📖 Album';
+  btn.style.background  = inAlbum ? 'rgba(217,119,6,0.85)' : 'rgba(255,255,255,.1)';
+  btn.style.borderColor = inAlbum ? 'rgba(217,119,6,0.85)' : 'rgba(255,255,255,.25)';
+}
+
 
 /**
  * Displays a photo in the lightbox.
@@ -614,13 +888,14 @@ function lbNavigate(delta){
   const p = lbPhotos[next];
   lbIndex = next;
   currentLbPhotoId = p.id;
-  currentLbUrl = p._cachedFullUrl || null; // may be null — will be loaded async
+  currentLbUrl = p._cachedFullUrl || null;
   updateLbFavBtn();
+  updateLbAlbumBtn();
   updateLbNav();
-  updateLbDownloadBtn(); // update Buy/Download label per-photo
-  // Show thumb instantly; full image loads async
+  updateLbDownloadBtn();
   _lbShowPhoto(p.id, p.thumbUrl);
 }
+
 
 /** Updates the lightbox download button label based on current photo's paid status. */
 function updateLbDownloadBtn() {
@@ -739,12 +1014,16 @@ function closeBuyNowModal() {
  */
 function _loadRazorpayScript() {
   return new Promise((resolve, reject) => {
-    // Already loaded
+    // Already loaded — Razorpay global is available
     if (typeof Razorpay !== 'undefined') { resolve(); return; }
-    // Check if script tag already exists (may be loading)
+    // Check if a script tag already exists (may be loading OR already loaded
+    // without the global being set yet — race condition on repeat clicks).
     const existing = document.querySelector('script[src*="checkout.razorpay"]');
     if (existing) {
-      // Wait for it to finish
+      // The script tag exists. If Razorpay is already defined by now (loaded
+      // between the first check and here), resolve immediately to avoid hanging
+      // on event listeners that will never fire for an already-loaded script.
+      if (typeof Razorpay !== 'undefined') { resolve(); return; }
       existing.addEventListener('load', resolve);
       existing.addEventListener('error', reject);
       return;
@@ -830,6 +1109,14 @@ async function initiateRazorpayCheckout(photoIdsOverride) {
 
     closeBuyNowModal();
 
+    // Guard: if keyId is missing, RAZORPAY_KEY_ID is not set on the server.
+    // new Razorpay({ key: undefined }) fails silently in most browsers — the
+    // checkout popup never opens and no error is surfaced to the user.
+    if (!orderData.keyId) {
+      showBanner('Payment gateway is not configured. Contact the event manager.', 'err');
+      return;
+    }
+
     // Step 3: Launch Razorpay checkout
     const options = {
       key:         orderData.keyId,
@@ -850,9 +1137,36 @@ async function initiateRazorpayCheckout(photoIdsOverride) {
           showBanner('Payment cancelled', 'ok');
         },
       },
-      handler: function(response) {
+      handler: async function(response) {
+        // Step 4: Verify payment server-side immediately (HMAC check)
+        // This marks the DB as paid without waiting for the webhook,
+        // so the button updates instantly and the client can download.
+        try {
+          const vr = await apiFetch('/payments/verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              razorpay_order_id:   response.razorpay_order_id,
+              razorpay_payment_id: response.razorpay_payment_id,
+              razorpay_signature:  response.razorpay_signature,
+            }),
+          });
+          if (!vr.ok) {
+            const vd = await vr.json().catch(() => ({}));
+            console.error('[payment] verify failed:', vd.error);
+            showBanner('Payment received but verification failed — contact support', 'err');
+            return;
+          }
+        } catch (verifyErr) {
+          console.error('[payment] verify error:', verifyErr);
+          showBanner('Payment received but could not verify — please refresh the page', 'err');
+          return;
+        }
         showBanner('Payment successful! Unlocking your photo…', 'ok');
-        pollForPaymentConfirmation(currentEvent.id, orderData.chargeableIds);
+        // Capture eventId at order-creation time (closure), NOT via currentEvent.id
+        // at callback time — currentEvent may be null if the user navigated away
+        // while the Razorpay modal was open, which would throw a TypeError.
+        pollForPaymentConfirmation(orderData.eventId || currentEvent?.id, orderData.chargeableIds);
       },
     };
 
@@ -883,14 +1197,42 @@ async function initiateRazorpayCheckout(photoIdsOverride) {
 
 
 
+/** Shows a centered animated payment success overlay. */
+function showPaymentSuccessPopup(count) {
+  document.getElementById('pay-success-popup')?.remove();
+  const div = document.createElement('div');
+  div.id = 'pay-success-popup';
+  div.style.cssText = 'position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.75);backdrop-filter:blur(10px)';
+  div.innerHTML = `
+    <style>
+      @keyframes _popIn{from{opacity:0;transform:scale(.8) translateY(20px)}to{opacity:1;transform:none}}
+      @keyframes _bounce{0%,100%{transform:scale(1)}50%{transform:scale(1.3)}}
+      #pay-success-popup .psp-card{animation:_popIn .4s cubic-bezier(.34,1.56,.64,1) both}
+      #pay-success-popup .psp-emoji{display:block;animation:_bounce .7s ease .3s both}
+    </style>
+    <div class="psp-card" style="background:var(--surface,#1e1e2e);border-radius:24px;padding:2.5rem 2rem;text-align:center;max-width:320px;width:90%;box-shadow:0 24px 80px rgba(0,0,0,.6)">
+      <span class="psp-emoji" style="font-size:60px;margin-bottom:.75rem">🎉</span>
+      <div style="font-size:22px;font-weight:800;color:#16a34a;margin-bottom:.5rem">Payment Successful!</div>
+      <div style="font-size:14px;color:var(--muted,#888);margin-bottom:1.5rem">${count} photo${count!==1?'s':''} unlocked.<br>Downloads starting automatically…</div>
+      <button onclick="document.getElementById('pay-success-popup').remove()" style="height:40px;padding:0 28px;border-radius:50px;border:none;background:linear-gradient(135deg,#16a34a,#15803d);color:#fff;font-size:14px;font-weight:700;cursor:pointer;letter-spacing:.3px">Got it ✓</button>
+    </div>`;
+  document.body.appendChild(div);
+  div.addEventListener('click', e => { if (e.target === div) div.remove(); });
+  setTimeout(() => div.remove(), 8000);
+}
+
 /**
- * Polls /payments/my-purchases every 2 seconds for up to 30 seconds
- * to confirm the webhook has processed and update the paid photo set.
+ * Polls /payments/my-purchases every 2 seconds (max 30s) and triggers
+ * auto-download of all selected photos on confirmation.
  */
 async function pollForPaymentConfirmation(eventId, expectedPhotoIds) {
-  const expectedSet = new Set(expectedPhotoIds);
-  const maxAttempts = 15; // 15 × 2s = 30s
+  const maxAttempts = 15;
   let attempts = 0;
+  // Snapshot pending download list NOW (before re-renders or callbacks can clear it)
+  const allPendingIds = window._multiSelectPendingDownloadIds
+    ? [...window._multiSelectPendingDownloadIds]
+    : [...expectedPhotoIds];
+  window._multiSelectPendingDownloadIds = null;
 
   const poll = async () => {
     attempts++;
@@ -900,30 +1242,41 @@ async function pollForPaymentConfirmation(eventId, expectedPhotoIds) {
       const { paidPhotoIds } = await r.json();
       const newSet = new Set(paidPhotoIds);
 
-      // Check if all expected photos are now paid
       const allConfirmed = expectedPhotoIds.every(id => newSet.has(id));
       if (allConfirmed) {
         paidPhotoSet = newSet;
-        renderLibrary(allPhotos); // re-render with ₹ Paid badges
-        updateLbDownloadBtn();    // update lightbox button label immediately
-        showBanner(`✓ ${expectedPhotoIds.length} photo${expectedPhotoIds.length!==1?'s':''} unlocked — tap Download to save`, 'ok');
-        return; // stop polling
+        renderLibrary(allPhotos);
+        updateLbDownloadBtn();
 
+        const idsToDownload = allPendingIds.filter(id => newSet.has(id));
+        showPaymentSuccessPopup(idsToDownload.length || expectedPhotoIds.length);
+
+        if (idsToDownload.length > 0) {
+          setTimeout(async () => {
+            for (let i = 0; i < idsToDownload.length; i++) {
+              const url = await _getDownloadUrl(idsToDownload[i]);
+              if (url && url !== 'PURCHASE_REQUIRED') await downloadUrl(url, `photo-${i+1}.jpg`);
+              await new Promise(r => setTimeout(r, 400));
+            }
+          }, 600);
+        }
+        if (selectMode) toggleSelectMode();
+        return;
       }
     } catch {}
 
     if (attempts < maxAttempts) {
       setTimeout(poll, 2000);
     } else {
-      // Timeout — reload purchases anyway
       await loadPaidPurchases();
       renderLibrary(allPhotos);
-      showBanner('Photos unlocked — you can now download them', 'ok');
+      showPaymentSuccessPopup(expectedPhotoIds.length);
     }
   };
 
-  setTimeout(poll, 2000); // first check after 2s
+  setTimeout(poll, 2000);
 }
+
 
 
 
@@ -1174,6 +1527,87 @@ async function discardCliNotif(id) {
   pollCliNotifications();
 }
 
+
+// ── Album Select Mode ─────────────────────────────────────────────
+let albumSelectMode = false;
+let selectedAlbumIds = new Set();
+
+function toggleAlbumSelectMode() {
+  albumSelectMode = !albumSelectMode;
+  selectedAlbumIds.clear();
+  const btn = document.getElementById('album-select-btn');
+  if (btn) { btn.textContent = albumSelectMode ? '✕ Cancel' : '☑ Select'; btn.classList.toggle('btn-primary', albumSelectMode); }
+  loadCliAlbum();
+}
+
+function toggleAlbumPhotoSelect(photoId) {
+  if (selectedAlbumIds.has(photoId)) selectedAlbumIds.delete(photoId);
+  else selectedAlbumIds.add(photoId);
+  document.querySelectorAll('#cli-album-library .photo-thumb').forEach(el => {
+    if ((el.getAttribute('onclick')||'').includes(photoId)) {
+      el.classList.toggle('photo-selected', selectedAlbumIds.has(photoId));
+      const chk = el.querySelector('.photo-select-check');
+      if (chk) chk.classList.toggle('checked', selectedAlbumIds.has(photoId));
+    }
+  });
+  _updateAlbumSelectBar();
+}
+
+function _updateAlbumSelectBar() {
+  let bar = document.getElementById('album-select-bar');
+  if (!albumSelectMode || selectedAlbumIds.size === 0) { if (bar) bar.style.display = 'none'; return; }
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'album-select-bar';
+    bar.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:900;display:flex;align-items:center;gap:10px;background:var(--surface);border:1px solid var(--border);border-radius:50px;padding:10px 20px;box-shadow:0 8px 32px rgba(0,0,0,.4);backdrop-filter:blur(12px);';
+    document.body.appendChild(bar);
+  }
+  const n = selectedAlbumIds.size;
+  const ids = [...selectedAlbumIds];
+  const isPaidMode = currentEvent?.allow_paid_download === true;
+  const pricePerPhoto = parseFloat(currentEvent?.price_per_photo || 0);
+  const chargeableIds = ids.filter(id => !paidPhotoSet.has(id));
+  const alreadyPaidIds = ids.filter(id => paidPhotoSet.has(id));
+  const total = chargeableIds.length * pricePerPhoto;
+  if (isPaidMode) {
+    const hasChargeable = chargeableIds.length > 0;
+    let label = hasChargeable && alreadyPaidIds.length
+      ? `💳 Pay ₹${total.toFixed(0)} + Download ${n} (${alreadyPaidIds.length} paid)`
+      : hasChargeable ? `💳 Pay ₹${total.toFixed(0)} & Download ${n}`
+      : `⬇ Download ${n} paid`;
+    bar.innerHTML = `<span style="font-size:13px;color:var(--muted)">${n} selected</span>
+      <button class="btn btn-primary" style="border-radius:50px" onclick="_albumSelectAction()">${label}</button>
+      <button class="btn btn-sm" style="border-radius:50px" onclick="toggleAlbumSelectMode()">Cancel</button>`;
+  } else {
+    bar.innerHTML = `<span style="font-size:13px;color:var(--muted)">${n} selected</span>
+      <button class="btn btn-primary" style="border-radius:50px" onclick="_albumSelectAction()">⬇ Download ${n}</button>
+      <button class="btn btn-sm" style="border-radius:50px" onclick="toggleAlbumSelectMode()">Cancel</button>`;
+  }
+  bar.style.display = 'flex';
+}
+
+async function _albumSelectAction() {
+  const ids = [...selectedAlbumIds];
+  if (!ids.length) return;
+  const isPaidMode = currentEvent?.allow_paid_download === true;
+  if (isPaidMode) {
+    const chargeableIds = ids.filter(id => !paidPhotoSet.has(id));
+    if (!chargeableIds.length) {
+      toggleAlbumSelectMode();
+      showBanner(`Downloading ${ids.length} photo…`);
+      for (let i=0;i<ids.length;i++) { const u=await _getDownloadUrl(ids[i]); if(u&&u!=='PURCHASE_REQUIRED') await downloadUrl(u,`photo-${i+1}.jpg`); await new Promise(r=>setTimeout(r,350)); }
+      return;
+    }
+    window._multiSelectPendingDownloadIds = ids;
+    openBuyNowModal(chargeableIds);
+  } else {
+    if (!cliAllowDownload) { showDownloadBlockedModal(); return; }
+    toggleAlbumSelectMode();
+    showBanner(`Downloading ${ids.length} photo…`);
+    for (let i=0;i<ids.length;i++) { const u=await _getDownloadUrl(ids[i]); if(u) await downloadUrl(u,`photo-${i+1}.jpg`); await new Promise(r=>setTimeout(r,350)); }
+  }
+}
+
 // ── Premium Feature Flags (Client) ──
 async function refreshCliUserFlags(){
   try{
@@ -1200,6 +1634,7 @@ async function loadCliAlbum(){
   const libEl     = document.getElementById('cli-album-library');
   const countEl   = document.getElementById('cli-album-count');
   const dlBtn     = document.getElementById('dl-cli-album');
+  const selBtn    = document.getElementById('album-select-btn');
 
   if(!cliFeatureAlbum){
     if(gateEl) gateEl.style.display='block';
@@ -1216,19 +1651,31 @@ async function loadCliAlbum(){
     cliAlbumPhotos = await r.json();
     cliAlbumSet = new Set(cliAlbumPhotos.map(p=>p.id));
 
+    const isPaidMode = currentEvent?.allow_paid_download === true;
+    const canSelect  = cliAllowDownload || isPaidMode;
     if(countEl) countEl.textContent = `${cliAlbumPhotos.length} photo${cliAlbumPhotos.length!==1?'s':''} in album`;
-    if(dlBtn) dlBtn.style.display = (cliAlbumPhotos.length && cliAllowDownload) ? 'inline-flex' : 'none';
+    if(dlBtn)   dlBtn.style.display   = (cliAlbumPhotos.length && cliAllowDownload) ? 'inline-flex' : 'none';
+    if(selBtn)  selBtn.style.display  = (cliAlbumPhotos.length && canSelect) ? 'inline-flex' : 'none';
+    if(selBtn)  selBtn.textContent    = albumSelectMode ? '✕ Cancel' : '☑ Select';
+    if(selBtn)  selBtn.classList.toggle('btn-primary', albumSelectMode);
 
     if(!cliAlbumPhotos.length){
       if(libEl) libEl.innerHTML='<div class="empty"><div class="empty-icon">📚</div><div class="empty-title">No photos in album yet</div><div style="font-size:13px;color:var(--muted);margin-top:.5rem">The event manager adds photos to the album.</div></div>';
       return;
     }
 
-    if(libEl) libEl.innerHTML=`<div class="photo-grid">${cliAlbumPhotos.map(p=>`
-      <div class="photo-thumb" onclick="openLb('${p.thumbUrl.replace(/'/g,"\\'")}',null,'${p.id}')">
+    if(libEl) libEl.innerHTML=`<div class="photo-grid">${cliAlbumPhotos.map((p,i)=>`
+      <div class="photo-thumb ${albumSelectMode && selectedAlbumIds.has(p.id) ? 'photo-selected' : ''}"
+        onclick="${albumSelectMode ? `toggleAlbumPhotoSelect('${p.id}')` : `openLb('${p.thumbUrl.replace(/'/g,"\\'")}'.replace(/\\\\/g,''),null,'${p.id}',window.cliAlbumArr,${i})`}">
         <img src="${p.thumbUrl}" loading="lazy" onerror="this.parentElement.style.display='none'">
-        <button class="fav-btn active" data-album-id="${p.id}" onclick="event.stopPropagation();toggleCliAlbum('${p.id}')" style="background:rgba(217,119,6,0.85)" title="Remove from album">📚</button>
+        ${albumSelectMode ? `<div class="photo-select-check ${selectedAlbumIds.has(p.id)?'checked':''}"></div>` : ''}
+        <button class="fav-btn active" data-album-id="${p.id}"
+          onclick="event.stopPropagation();${albumSelectMode ? `toggleAlbumPhotoSelect('${p.id}')` : `toggleCliAlbum('${p.id}')`}"
+          style="background:rgba(217,119,6,0.85)${albumSelectMode?';opacity:.5':''}" title="Remove from album">📚</button>
+        ${isPaidMode && paidPhotoSet.has(p.id) ? '<span class="paid-badge">₹ Paid</span>' : ''}
       </div>`).join('')}</div>`;
+    window.cliAlbumArr = cliAlbumPhotos;
+    _updateAlbumSelectBar();
   }catch(e){ if(!['ACCESS_REVOKED','SESSION_EXPIRED'].includes(e.message)) showBanner('Failed to load album','err'); }
 }
 
